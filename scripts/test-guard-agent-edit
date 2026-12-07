@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# Tests for scripts/guard-agent-edit, copied into a throwaway repository with
+# a worktree under .claude/worktrees/, and run as the hook runs it: the
+# payload on stdin, exit 0 allows, exit 2 blocks.
+# Usage: scripts/test-guard-agent-edit [-q]
+# path table: own paths only
+set -uo pipefail
+source "$(dirname "$0")/_test-lib.sh"
+
+main="$tmp/main"
+wt="$main/.claude/worktrees/w1"
+mkdir -p "$main/scripts" "$main/.claude"
+cp "$root/scripts/guard-agent-edit" "$main/scripts/"
+printf '# M\n' >"$main/README.md"
+printf '{}\n' >"$main/.claude/settings.json"
+g -C "$main" init -q
+g -C "$main" add -A
+g -C "$main" commit -q -m base
+g -C "$main" worktree add -q -b w1 "$wt"
+mkdir -p "$main/.claude/worktrees/plain" "$tmp/elsewhere"
+g init -q "$tmp/foreign"
+g -C "$tmp/foreign" commit -q --allow-empty -m foreign
+g -C "$tmp/foreign" worktree add -q -b f "$main/.claude/worktrees/foreign"
+ln -s "$wt/scripts" "$wt/inlink"
+ln -s "$main" "$wt/outlink"
+ln -s "$main/README.md" "$wt/outfile.md"
+ln -s "$tmp/nowhere/x.md" "$wt/dangling.md"
+ln -s ../../../../README.md "$wt/relout.md"
+# Under /tmp/claude/ a folder of its own, removed at the end.
+tc="$(mktemp -d /tmp/claude/kf-guard-test.XXXXXX)" || { bad 'mktemp under /tmp/claude' '' && finish; exit 1; }
+ln -s "$main" "$tc/outlink"
+guard="$main/scripts/guard-agent-edit"
+msg='Work in the worktree your brief names, with absolute paths'
+
+payload() { jq -cn --arg t "$1" --arg p "$2" '{tool_name: $t, tool_input: {file_path: $p}}'; } # payload <tool> <path>
+run() { # run <payload> [script]: sets out and rc
+  out="$(printf '%s' "$1" | "${2:-$guard}" 2>&1)"
+  rc=$?
+}
+allows() { # allows <label> <path> [tool]
+  run "$(payload "${3:-Write}" "$2")"
+  [ "$rc" = 0 ] && [ -z "$out" ] && ok "allows $1" || bad "allows $1" "exit $rc: $out"
+}
+blocks() { # blocks <label> <path> <text> [tool]
+  run "$(payload "${4:-Edit}" "$2")"
+  [ "$rc" = 2 ] && grep -qF -- "$3" <<<"$out" && grep -qF -- "$msg" <<<"$out" && ok "blocks $1" || bad "blocks $1" "exit $rc, want '$3': $out"
+}
+blocks_raw() { # blocks_raw <label> <payload> <text>
+  run "$2"
+  [ "$rc" = 2 ] && grep -qF -- "$3" <<<"$out" && ok "blocks $1" || bad "blocks $1" "exit $rc, want '$3': $out"
+}
+
+# Inside a worktree of this repository, or under /tmp/claude/.
+allows 'a new file in a worktree' "$wt/docs/new.md"
+allows 'an existing file in a worktree' "$wt/README.md" Edit
+allows "a worktree's own .claude/ folder" "$wt/.claude/agents/x.md"
+allows 'a symbolic link that stays inside the worktree' "$wt/inlink/new.sh"
+allows 'a new file under /tmp/claude/' /tmp/claude/project/guard-test/new.txt
+allows 'a new file under /private/tmp/claude/' /private/tmp/claude/project/guard-test/new.txt
+run '{"tool_name":"Bash","tool_input":{"command":"ls"}}'
+[ "$rc" = 0 ] && ok 'allows another tool without a file_path' || bad 'allows another tool without a file_path' "exit $rc: $out"
+
+# The main checkout and everything else.
+blocks 'a file of the main checkout' "$main/README.md" 'lies outside the worktrees and /tmp/claude/'
+blocks 'a new file in the main checkout' "$main/docs/new.md" 'lies outside the worktrees and /tmp/claude/' Write
+blocks "the main checkout's .claude/ outside worktrees/" "$main/.claude/settings.json" 'lies outside the worktrees'
+blocks 'a file directly in .claude/worktrees/' "$main/.claude/worktrees/x.txt" 'is not a file inside a worktree'
+blocks 'a worktree folder itself' "$main/.claude/worktrees/w1" 'is not a file inside a worktree'
+blocks 'a worktree folder with a trailing slash' "$main/.claude/worktrees/w1/" 'is not a file inside a worktree'
+blocks 'a folder under worktrees/ that is not a worktree' "$main/.claude/worktrees/plain/a.md" 'is not a worktree of this repository'
+blocks "another repository's worktree under worktrees/" "$main/.claude/worktrees/foreign/a.md" 'is not a worktree of this repository'
+blocks 'a path in another folder' "$tmp/elsewhere/a.md" 'lies outside'
+blocks 'a system file' /etc/hosts 'lies outside'
+blocks 'a folder whose name starts with /tmp/claude' /tmp/claude-other/a.txt 'lies outside'
+blocks '/tmp/claude/ itself' /tmp/claude/ 'lies outside'
+
+# The form of the path.
+blocks 'a relative path' docs/a.md 'is a relative path'
+blocks 'a path with .. out of the worktree' "$wt/../../../README.md" 'has a . or .. part'
+blocks 'a path with .. that stays inside' "$wt/docs/../README.md" 'has a . or .. part'
+blocks 'a path with a . part' "$wt/./README.md" 'has a . or .. part'
+blocks 'a symbolic link to the main checkout' "$wt/outlink/README.md" 'leads out of'
+blocks 'a new file through a symbolic link out' "$wt/outlink/docs/new.md" 'leads out of' Write
+blocks 'a file that is a symbolic link out' "$wt/outfile.md" 'leads out of'
+blocks 'a relative symbolic link out' "$wt/relout.md" 'leads out of'
+blocks 'a dangling symbolic link out' "$wt/dangling.md" 'leads out of' Write
+blocks 'a symbolic link out of /tmp/claude/' "$tc/outlink/README.md" 'leads out of'
+blocks 'an empty file_path' '' 'file_path is empty'
+blocks_raw 'a null file_path' '{"tool_name":"Write","tool_input":{"file_path":null}}' 'file_path is empty'
+blocks_raw 'Write without a file_path' '{"tool_name":"Write","tool_input":{"content":"x"}}' 'names no file_path'
+blocks_raw 'Edit without a file_path' '{"tool_name":"Edit","tool_input":{}}' 'names no file_path'
+blocks_raw 'NotebookEdit with a notebook_path outside' '{"tool_name":"NotebookEdit","tool_input":{"notebook_path":"/etc/x.ipynb"}}' 'lies outside'
+blocks_raw 'a payload that is not JSON' 'not json' 'is not JSON'
+blocks_raw 'a tool_input that is not an object' '{"tool_name":"Write","tool_input":"x"}' 'is not JSON with a tool_input object'
+
+# The main checkout comes from the script's location, not from where it runs.
+p="$(payload Write "$wt/a.md")"
+out="$(cd "$tmp/elsewhere" && printf '%s' "$p" | CLAUDE_PROJECT_DIR="$tmp/elsewhere" "$guard" 2>&1)"
+[ "$?" = 0 ] && ok 'the working directory and CLAUDE_PROJECT_DIR do not change the main checkout' || bad 'working directory and environment' "$out"
+out="$(cd "$tmp/foreign" && printf '%s' "$p" | GIT_DIR="$tmp/foreign/.git" "$guard" 2>&1)"
+[ "$?" = 0 ] && ok "GIT_DIR of another repository does not change the main checkout" || bad 'GIT_DIR of another repository' "$out"
+p="$(payload Write "$tmp/foreign/a.md")"
+out="$(cd "$tmp/foreign" && printf '%s' "$p" | GIT_DIR="$tmp/foreign/.git" "$guard" 2>&1)"
+[ "$?" = 2 ] && ok 'a working directory and GIT_DIR in another repository allow nothing there' || bad 'another repository as working directory' "$out"
+cp "$guard" "$wt/scripts/guard-agent-edit"
+run "$(payload Write "$main/README.md")" "$wt/scripts/guard-agent-edit"
+r1="$rc"
+run "$(payload Write "$wt/a.md")" "$wt/scripts/guard-agent-edit"
+[ "$r1" = 2 ] && [ "$rc" = 0 ] && ok 'a copy in a worktree finds the same main checkout' || bad 'a copy in a worktree' "exit $r1 and $rc: $out"
+mkdir -p "$tmp/nogit/scripts"
+cp "$guard" "$tmp/nogit/scripts/"
+run "$(payload Write /tmp/claude/x.txt)" "$tmp/nogit/scripts/guard-agent-edit"
+[ "$rc" = 2 ] && grep -qF 'git names no repository' <<<"$out" && ok 'blocks everything when git names no repository for the script' || bad 'no repository' "exit $rc: $out"
+
+# --tmp-only: /tmp/claude/ and nothing else, no worktree either.
+tmp_msg='You change no file of the repository: write only under /tmp/claude/'
+tmp_only() { # tmp_only <label> <path> <want exit> [text]
+  out="$(payload Write "$2" | "$guard" --tmp-only 2>&1)"
+  rc=$?
+  if [ "$3" = 0 ]; then
+    [ "$rc" = 0 ] && [ -z "$out" ] && ok "--tmp-only allows $1" || bad "--tmp-only allows $1" "exit $rc: $out"
+  else
+    [ "$rc" = 2 ] && grep -qF -- "$4" <<<"$out" && grep -qF -- "$tmp_msg" <<<"$out" && ok "--tmp-only blocks $1" || bad "--tmp-only blocks $1" "exit $rc, want '$4': $out"
+  fi
+}
+tmp_only 'a new file under /tmp/claude/' /tmp/claude/project/guard-test/new.txt 0
+tmp_only 'a new file under /private/tmp/claude/' /private/tmp/claude/project/guard-test/new.txt 0
+tmp_only 'a file in a worktree' "$wt/docs/new.md" 2 'lies in a worktree, and this agent writes in no worktree'
+tmp_only 'a folder under worktrees/ that is not a worktree' "$main/.claude/worktrees/plain/a.md" 2 'lies in a worktree'
+tmp_only 'a file of the main checkout' "$main/README.md" 2 'lies outside /tmp/claude/'
+tmp_only 'a system file' /etc/hosts 2 'lies outside /tmp/claude/'
+tmp_only 'a symbolic link out of /tmp/claude/' "$tc/outlink/README.md" 2 'leads out of'
+tmp_only 'a relative path' docs/a.md 2 'is a relative path'
+out="$(printf '{}' | "$guard" --other 2>&1)"
+[ "$?" = 2 ] && grep -qF 'usage:' <<<"$out" && ok 'refuses an unknown option' || bad 'an unknown option' "$out"
+
+case "$tc" in /tmp/claude/kf-guard-test.?*) rm -rf "$tc" ;; esac
+finish

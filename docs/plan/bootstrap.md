@@ -1,0 +1,121 @@
+# Plan: building vouch from `docs/brief.md`
+
+Status: accepted by the user for an autonomous build, 2026-12-08.
+
+Method: the `agentic-project-setup` skill (bootstrap mode), with two changes the user asked for:
+
+- **The checks are left out.** The skill's bash gate (`scripts/check`, `check-log`, `_log.sh`, `test-gate`, `.githooks/*`) is not installed here, and no check is proven failing for the harness. vouch *is* that gate's replacement; the bash version serves only as the reference, in `example/`. Until vouch can gate itself (end of M2), a branch lands when `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test` pass on it, run by the merger, and an Opus review approved it.
+- **Models:** every implementation agent (worker, merger, docs-writer, fix rounds) runs on **Sonnet**; every review (reviewer, docs-reviewer, spec/plan review) runs on **Opus**. No Opus worker, also not for the risky parts: there the Opus review comes before the merge, and a Sonnet worker that fails its checks twice is replaced by a fresh Sonnet worker with the reviewer's exact findings list.
+
+## Reference material in `example/`
+
+`example/` is its own git repository (3 commits): knowledge-fabric's checks, copied unchanged, on a minimal notes app (Go server, 27 `.go` files; React/TS web UI).
+
+| What | Where | Used for |
+|---|---|---|
+| The old runner | `example/scripts/check` (533 lines): `steps_for` path table, `--plan`, `--only`, `--all`, `--dir`, short output, per-run logs, disk precondition | behaviour vouch must match or improve; source of the `vouch.toml` translation |
+| The old record and judge | `example/scripts/_log.sh` (94), `scripts/check-log` (43) | record semantics (pass per tree, judge installed from main) |
+| The old gate | `example/.githooks/pre-commit` (47), `.githooks/reference-transaction` (74) | the gate rules and edge cases (packed-refs, `branch -D`, rename onto main) |
+| The old gate tests | `example/scripts/test-gate` (1,123 lines) | a catalogue of gate cases to port to vouch's Rust integration tests |
+| The small project | the notes app with ~16 steps (`docs`, `openapi`, `go-lint`, `tidy`, `arch`, `go-test`, `biome`, `tsc`, `vitest`, `knip`, `e2e`, …) | shadow-mode comparison and a real end-to-end run in M3 |
+
+Known state of the example (`example/EXAMPLE.md`): `openapi`, `migrations`, `client`, `suppressions`, `biome`, `tsc`, `vitest`, `knip` passed; `docs`, `arch`, `go-test`, `tidy`, `sized-tests` fail for example-only reasons; `e2e` needs Chromium outside the sandbox. For vouch this is fine: the shadow comparison is about *which* checks run, and the real runs use a mix of passing and failing steps on purpose.
+
+Agents never change `example/` in place: they clone it to `/tmp/claude/vouch/example-<task>/` and work there. `example/` goes into vouch's `.gitignore`.
+
+## Phase 0 — setup (orchestrator, no agents)
+
+1. `CLAUDE.md` in phase-1 form (name vouch, one-line purpose, way-of-working bullets, pointer to the brief).
+2. Brief: moved to `docs/brief.md`. Its open questions are answered under "Decisions" below and in `docs/decisions/0001`–`0003`; its 10 acceptance scenarios become the spec's acceptance checks in I-S1. Moving it to `docs/brief.md` is done.
+3. Stack: already decided (Rust crate, one static binary, `cargo install`). Record it as `docs/decisions/0001-rust-binary.md`. Candidate crates (checked with Context7 before use): `clap` (CLI), `toml` + `serde` (config), `globset`/`ignore` (globs), `sha1` or `gix` for blob ids (or shelling to `git`; measured fast enough in the brief), `serde_json` (events, `--json`), `nix`/`libc` (process groups, kill), `tempfile` + `assert_cmd` (integration tests).
+4. Settings and sandbox probe: propose the missing user settings (`templates/user-settings.md`), then probe inside the sandbox: `cargo build` with the shared `~/.cargo` registry and a target dir outside the repo, `cargo test`, `git init`/commit in a temp repo, `git worktree add`. Exact narrow settings for any block go to the user.
+5. Install the harness from the skill templates **without the gate**. Done: `.claude/settings.json` (force-push and main-checkout reset denies, `bash-guard.sh` before every Bash call, `deny-permission-prompts.sh` rejecting **every** permission prompt for the main session and agents, logged to `/tmp/claude/vouch/permission-requests.log`) and `.claude/hooks/{bash-guard.sh,_lib.sh}`. Still to do: `.claude/agents/{worker,merger,reviewer,docs-writer,docs-reviewer}.md` (no screen-reviewer: no UI), models set as above. `after-edit.sh` runs `rustfmt` on the edited file only. Then `git init`, first commit, restart once so the agents are listed.
+
+## Phase 1 — one light spec (Sonnet writes, Opus reviews)
+
+Docs stay light in this project: one spec file, no area specs, no separate milestone files. This plan is the plan; increments are marked done in its tables. Technical debt is recorded only when it is critical (a wrong pass, a gate bypass, a lost or corrupt record), as a short list at the end of this file.
+
+- **I-S1 spec** — `docs-writer` (Sonnet) writes `docs/specs/vouch.md`, a few pages at most: the `vouch.toml` format with one full example, the fingerprint rule, the record and event-log locations and line formats, the exact output lines, the `--json` shape for `run`/`plan`/`status`, and the 10 acceptance scenarios as the acceptance checks. Short `RF-`/`RN-` IDs only where a test cites them. `docs-reviewer` (Opus) holds it against `docs/brief.md`, this plan's decisions and the command interface. It must be in place before I-07.
+
+## Milestones (each increment: one branch, one worktree, Sonnet worker → Opus review → Sonnet merger)
+
+### M1 — the runner (no gate yet)
+| ID | Increment | After |
+|---|---|---|
+| I-01 | Crate skeleton: `clap` CLI (`run`, `plan`, `status`, `hooks`), exit codes 0/1/2, `--dir <path>` accepted only as the last argument and for any repo with a `vouch.toml`, temp root under `$TMPDIR`; one integration test in a throwaway git repo | — |
+| I-02 | Config: TOML load, checks/global/env/version inputs, `manual`, `covers`, `findings_exit`, `require`, `timeout`; errors on unknown names, `after` cycles, warning on globs matching nothing | I-01 |
+| I-03 | Fingerprints: blob ids from index, dirty/untracked files, `ls-tree <commit>`; glob matching with `**` and `!`; env and version-command inputs; computed inputs | I-02 |
+| I-04 | Record: store next to the git common dir, atomic append, shared by worktrees; lookup by fingerprint | I-03 |
+| I-05 | Scheduler: parallel `jobs`/`auto`, `weight`, `after`, `not_with` (both ways), `exclusive`, `fail_fast`, "not run" propagation | I-02 |
+| I-06 | Execution: process groups, timeout and Ctrl-C kill, per-check log files with retention, re-hash after the run and discard on change | I-04, I-05 |
+| I-07 | Agent output: one line per check, failure excerpt (patterns + tail, ≤60 lines × 200 chars, <12 KB), warnings on pass, verdict line, `--json`; `plan` with reasons | I-06 |
+| I-07b | Agent queries: `plan --branch [--base]`, `which <path>`, `run --files`, `list`, `explain`, `log`, `last`, `config check` | I-07 |
+| I-07c | `vouch file <path>...` (per-file `on_file` checks for the after-edit hook) and `vouch init` | I-03 |
+| I-08 | M1 acceptance: scenarios 1, 4, 5, 7, 8 as integration tests with stub checks | all above |
+
+### M2 — the gate and the event log
+| ID | Increment | After |
+|---|---|---|
+| I-09 | `status [<ref>]` from `ls-tree` fingerprints | M1 |
+| I-10 | `hooks install`: installed binary path, hooks written outside the branch; `reference-transaction` (fast-forward only, no merge commits, every gained commit passes, no deletion) and `pre-commit` (direct paths, staged content checked and recorded) | I-09 |
+| I-11 | Event log: JSONL, atomic concurrent append, gate decisions; reader command (`vouch events`) | I-04 |
+| I-11b | `hooks status`/`uninstall`, `vouch doctor`, `vouch prune` | I-10 |
+| I-12 | Port the relevant cases of `example/scripts/test-gate` to Rust hook tests driving real `git` | I-10 |
+| I-13 | Record trust: documented deny rule; refuse a record it cannot trust, if feasible | I-10 |
+| I-14 | M2 acceptance: scenarios 2, 3, 6, 9, 10; then **vouch gates its own repo** (a `vouch.toml` with fmt/clippy/test) and replaces the interim cargo merge rule | all above |
+
+### M3 — the example as proof
+| ID | Increment | After |
+|---|---|---|
+| I-15 | Translate `example/scripts/check`'s `steps_for` into `vouch.toml` for the example, including computed inputs for script tests (grep of test scripts that name a script) and `e2e-extended` as `manual` | M2 |
+| I-16 | Shadow comparison: a script that, for a list of example commits/diffs, compares `scripts/check --plan` with `vouch plan` and lists every difference; differences explained or fixed | I-15 |
+| I-17 | Real run on a clone of the example: full run outside the sandbox (incl. `e2e` with Chromium), then a web-only change reruns only web checks; gate installed on the clone and scenario 9 repeated there | I-15 |
+| I-18 | M3 acceptance: measured times (bash full run vs. vouch cold vs. vouch warm), README with install and the knowledge-fabric adoption steps | all above |
+
+Adoption in knowledge-fabric itself stays out of this repo, as the brief says.
+
+Every branch that changes the scheduler, fingerprinting, record or hooks gets the Opus review before merge (the skill's rule for check scripts applies here to the whole product).
+
+## Decisions (user, 2026-12-08)
+
+1. **Which config judges a branch:** both. The gate requires every non-manual check of the protected branch's config **and** of the branch's own config, each with its own definition. A branch can add or tighten checks, not drop one.
+2. **Flaky tests:** `retries = 0` by default, configurable per check; a pass after a retry counts but is shown and logged as `flaky`.
+3. **Output format:** settled in I-S1 (spec plus JSON shape), reviewed by Opus, before I-07.
+13. **Docs stay light:** one spec, this plan as the only plan file, tech debt only when critical.
+4. **`needs`:** dropped for v1; only `after`.
+5. **Bootstrap:** no special case; the first merge needs one full run, and `hooks install` says so.
+6. **License:** MIT.
+7. **Name and install:** `vouch`, one global binary (`cargo install --path .` into `~/.cargo/bin`), used by many projects, each with its own `vouch.toml` (TOML only).
+8. **Primary users are agents** (Claude Code in sandboxed worktrees); humans second.
+9. **Any directory:** `--dir <path>` accepts any directory whose git repository holds a `vouch.toml`. It is always the **last** argument (the parser refuses it anywhere else), so a permission rule such as `Bash(vouch run --dir *)` can allow it without allowing other trailing options.
+10. **Per-file checks:** `vouch file <path>...` replaces `scripts/check-file` in the after-edit hook.
+11. **Autonomy:** M1–M3 run without check-ins; I merge after the cargo checks and the Opus review; I stop only on a real blocker. `cargo install` and the example's browser run happen outside the sandbox. Every permission prompt is auto-rejected (`.claude/hooks/deny-permission-prompts.sh`), so those come back to the user as exact commands.
+12. **Bash usage:** one short plain command per call, no long chains.
+
+## Command interface (agent-first)
+
+Default: `vouch` with no command is `vouch run`, the smart run: only checks whose input fingerprint has no recorded pass.
+
+| Command | Purpose |
+|---|---|
+| `vouch [run]` | Smart run: run what has no pass for its current fingerprint; record results. |
+| `vouch run --only <check>[,<check>...]` | Run exactly these checks (cache ignored for them, result still recorded). |
+| `vouch run --all` | Every check including `manual` ones, cache ignored. |
+| `vouch run --files <path>...` | Smart run limited to the checks whose inputs match these paths. |
+| `vouch plan` | What a smart run would run now and why (`go-test ← internal/x.go changed`), and what it skips as passed. Runs nothing. |
+| `vouch plan --branch [--base <ref>]` | Which checks the branch's changes select since `merge-base <base> HEAD` (default base: the protected branch), cache ignored: "what does this branch need?" |
+| `vouch which <path>...` | Which checks a file selects (its run checks and its `vouch file` checks), with the matching glob. Works for files that do not exist yet. |
+| `vouch file <path>...` | Per-file fast checks (`on_file = "rustfmt {file}"`) for the after-edit hook; never cached; bounded output. |
+| `vouch status [<ref>]` | Whether a commit passed (every required check has a pass for its fingerprint in that commit); exit 0/1; lists what is missing. |
+| `vouch list` | The checks: name, manual, `after`/`not_with`, timeout, last result for the current fingerprint. |
+| `vouch explain <check>` | The check's fingerprint inputs: matched files, env values, version outputs, computed inputs; why it is or is not cached. |
+| `vouch log [<check>] [--run <id>]` | Re-print the bounded excerpt of the last (or named) run, plus the full-log path; reads logs agents cannot reach in the sandbox. |
+| `vouch last` | The last run's summary again, without running anything. |
+| `vouch config check` | Validate `vouch.toml` (unknown names, `after` cycles, globs matching nothing) without running. |
+| `vouch init` | Write a starter `vouch.toml`, detecting the stack (Cargo, Go, pnpm/npm). |
+| `vouch hooks install` / `hooks status` / `hooks uninstall` | Install, show or remove the gate hooks (binary path pinned, not read from the branch). |
+| `vouch doctor` | Check the setup: binary on PATH, hooks installed and current, record location writable here and not inside a worktree, config valid. |
+| `vouch events [--since <time>] [--json]` | Read the event log. |
+| `vouch prune` | Drop old run logs and records of fingerprints no longer reachable. |
+
+Global options on every command: `--json` (stable schema), `--jobs <n>`, `--fail-fast` / `--no-fail-fast`, `--config <file>`, `--quiet`, and `--dir <path>` as the last argument. Exit codes: 0 pass, 1 fail or findings, 2 usage, config or precondition error. No colour when not on a terminal. No shell wrapper, `cd`, or pipe is ever needed.

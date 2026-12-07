@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# PreToolUse hook (Edit|Write) for an agent started without a worktree of its
+# own: its working directory is the main checkout, and it works in the
+# worktree its brief names. It may create or change a file only inside
+# <main checkout>/.claude/worktrees/<name>/, where <name> is a worktree that
+# `git worktree list` names, or under /tmp/claude/ (also /private/tmp/claude/).
+# Reads the hook payload (JSON) on stdin; exit 0 allows, exit 2 blocks with
+# the reason on stderr, as the hooks in .claude/hooks/ do.
+# - The main checkout is the parent of the git common directory of this
+#   script's own location, never the working directory or an environment
+#   variable, which the agent could set.
+# - Blocked: an empty or relative path, a path with a "." or ".." part, a
+#   path whose real location (symbolic links followed, also a dangling one)
+#   lies outside the worktree or /tmp/claude/ its words name, and anything
+#   when the payload is not JSON or git names no main checkout.
+# - The path is tool_input.file_path (notebook_path for NotebookEdit). Edit,
+#   Write, MultiEdit and NotebookEdit without one are blocked: each writes a
+#   file. Another tool sent here without a path is allowed: it writes no
+#   file by path, and the hook's matcher chooses which tools come here.
+# - --tmp-only, for an agent that changes nothing in the repository (a
+#   reviewer): only /tmp/claude/ (also /private/tmp/claude/) is allowed, and
+#   a path in a worktree is blocked with a message that says so.
+# Usage: scripts/guard-agent-edit [--tmp-only] <payload.json
+set -uo pipefail
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
+
+tmp_only=0
+case "$#:${1:-}" in
+  0:) ;;
+  1:--tmp-only) tmp_only=1 ;;
+  *)
+    echo "usage: scripts/guard-agent-edit [--tmp-only] <payload.json" >&2
+    exit 2
+    ;;
+esac
+
+main=""
+block() {
+  if [ "$tmp_only" = 1 ]; then
+    printf 'guard-agent-edit: %s. You change no file of the repository: write only under /tmp/claude/.\n' "$1" >&2
+  else
+    printf 'guard-agent-edit: %s. Work in the worktree your brief names, with absolute paths: %s/.claude/worktrees/<name>/..., or under /tmp/claude/.\n' \
+      "$1" "${main:-<main checkout>}" >&2
+  fi
+  exit 2
+}
+
+# real <absolute path>: where it lies, every symbolic link followed; a part
+# that does not exist yet is kept as written. Fails on a link loop or a ".."
+# in a part that does not exist.
+real() {
+  local p="$1" rest="" n=0 t d
+  while :; do
+    if [ -L "$p" ]; then
+      n=$((n + 1))
+      [ "$n" -le 40 ] || return 1
+      t="$(readlink "$p")" || return 1
+      case "$t" in /*) p="$t" ;; *) p="${p%/*}/$t" ;; esac
+      p="${p%/}"
+      continue
+    fi
+    if [ -d "$p" ]; then
+      d="$(cd "$p" 2>/dev/null && pwd -P)" || return 1
+      break
+    fi
+    if [ -e "$p" ]; then
+      d="$(cd "${p%/*}/" 2>/dev/null && pwd -P)" || return 1
+      rest="/${p##*/}$rest"
+      break
+    fi
+    rest="/${p##*/}$rest"
+    p="${p%/*}"
+    [ -n "$p" ] || p=/
+  done
+  case "$rest/" in */./* | */../*) return 1 ;; esac
+  printf '%s%s\n' "${d%/}" "$rest"
+}
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)" || block "this script's folder cannot be read"
+common="$(git -C "$here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || block "git names no repository for $here"
+common="$(cd "$common" 2>/dev/null && pwd -P)" || block "the git common directory cannot be read"
+[ "${common##*/}" = .git ] || block "git names no main checkout for $here"
+main="${common%/.git}"
+
+payload="$(cat)"
+got="$(jq -r '.tool_name as $t | (.tool_input // {}) as $i
+  | if ($i | has("file_path")) then "p" + ($i.file_path // "" | tostring)
+    elif ($i | has("notebook_path")) then "p" + ($i.notebook_path // "" | tostring)
+    elif (["Edit", "Write", "MultiEdit", "NotebookEdit"] | index([$t])) then "m"
+    else "n" end' <<<"$payload" 2>/dev/null)" || block "the hook payload is not JSON with a tool_input object"
+case "$got" in
+  n) exit 0 ;;
+  m) block "the tool call names no file_path" ;;
+esac
+f="${got#p}"
+
+[ -n "$f" ] || block "file_path is empty"
+case "$f" in /*) ;; *) block "$f is a relative path" ;; esac
+case "$f/" in */./* | */../*) block "$f has a . or .. part" ;; esac
+
+case "$f" in
+  "$main/.claude/worktrees/"*)
+    [ "$tmp_only" = 0 ] || block "$f lies in a worktree, and this agent writes in no worktree"
+    rest="${f#"$main/.claude/worktrees/"}"
+    name="${rest%%/*}"
+    [ -n "$name" ] && [ "$rest" != "$name" ] && [ -n "${rest#*/}" ] || block "$f is not a file inside a worktree under $main/.claude/worktrees/"
+    area="$main/.claude/worktrees/$name"
+    ;;
+  /tmp/claude/?* | /private/tmp/claude/?*) area="${f%%/claude/*}/claude" ;;
+  *)
+    [ "$tmp_only" = 0 ] || block "$f lies outside /tmp/claude/"
+    block "$f lies outside the worktrees and /tmp/claude/"
+    ;;
+esac
+
+realarea="$(real "$area")" || block "$area cannot be resolved"
+realf="$(real "$f")" || block "$f cannot be resolved"
+case "$realf" in "$realarea"/?*) ;; *) block "$f leads out of $area (to $realf)" ;; esac
+
+if [ "$area" != "${area#"$main/"}" ]; then
+  listed=0
+  while IFS= read -r l; do
+    case "$l" in "worktree "*) [ "$(real "${l#worktree }")" != "$realarea" ] || listed=1 ;; esac
+  done < <(git -C "$main" worktree list --porcelain 2>/dev/null)
+  [ "$listed" = 1 ] || block "$area is not a worktree of this repository"
+fi
+exit 0

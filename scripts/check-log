@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Interim, until vouch gates this repository (milestone M2).
+# Usage: scripts/check-log [<ref>]: exit 0 if the ref's tree (default HEAD)
+# passed a full scripts/check, 1 otherwise. Works on the tree it lies in.
+set -uo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd -P)"
+ref="${1:-HEAD}"
+tree="$(git -C "$here" rev-parse "$ref^{tree}")" || exit 2
+main="$(cd "$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)/.." && pwd -P)"
+if grep -qxF "$tree" "$main/.vouch-interim/passed" 2>/dev/null; then
+  echo "check-log: $ref (tree $tree) passed"
+else
+  echo "check-log: $ref (tree $tree) has not passed: run scripts/check --dir <worktree>"
+  exit 1
+fi

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Interim merge report, until vouch gates this repository (milestone M2).
+# Usage: <worktree>/scripts/report-branch: the branch of the tree it lies in,
+# its commits on top of main, the files changed, and the check-log verdict.
+set -uo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd -P)"
+echo "branch: $(git -C "$here" branch --show-current)  head: $(git -C "$here" rev-parse --short HEAD)"
+echo "commits on top of main:"
+git -C "$here" log --oneline main..HEAD
+echo "files changed since main:"
+git -C "$here" diff --stat main...HEAD | tail -n 40
+echo "uncommitted:"
+git -C "$here" status --short
+"$here/scripts/check-log" HEAD
