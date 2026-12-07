@@ -57,7 +57,7 @@ Keys of `[check.<name>]`. `run` or `on_file` (or both) is required. Commands (`r
 | `not_with` | name list | `[]` | never at the same time as these (both directions) |
 | `exclusive` | bool | `false` | runs alone |
 | `weight` | integer >= 1 | `1` | slots taken against `jobs`; capped at `jobs` |
-| `computed` | string | none | command printing extra input paths, one per line, repo-relative, run in the top directory of the worktree (for `status <ref>` of another commit: in a temporary `git archive` export under the temp root) |
+| `computed` | string | none | command printing extra input paths, one per line, repo-relative, run in the top directory of the worktree (for `status <ref>` and the gate: in a temporary export of the commit under the temp root, built with `git read-tree <commit>` into a temporary `GIT_INDEX_FILE` and `git checkout-index -a --prefix=<dir>/`, not `git archive`). Each line is a repo-relative path: a line that is absolute, has an empty, `.` or `..` segment (after stripping one leading `./`), names a directory, or lies below a gitlink makes the `computed` command an error naming the line; a valid path that is absent from the source is omitted. Any non-zero exit is an error too, with the last 1 KB of stderr: in `run` the check reports `fail` with note `computed failed (exit <n>): <stderr tail>` and is not recorded; in `status` and the gate the check counts as missing. Timeout 60 s (SIGTERM to its process group, SIGKILL after 5 s) |
 
 Example:
 
@@ -100,7 +100,7 @@ inputs = ["internal/**/*.go"]
 [check.scripts-test]
 run = "scripts/run-script-tests"
 inputs = ["scripts/**"]
-computed = "grep -lE 'scripts/' scripts/test-*"
+computed = "grep -lE 'scripts/' scripts/test-*; test $? -le 1"
 not_with = ["go-test"]
 
 [check.e2e]
@@ -122,14 +122,14 @@ RF-FP-1, RF-FP-2. A fingerprint is a SHA-256, 64 lowercase hex characters, of th
 3. `global`: the sorted `(path, mode, blob)` triples of the files matched by `[global] inputs`.
 4. `files`: the sorted `(path, mode, blob)` triples of the files matched by the check's `inputs` plus the paths its `computed` command printed.
 5. `env`: sorted `NAME=value` (or `NAME unset`) of `[env]`.
-6. `versions`: sorted `name=output` of `[versions]` commands, trailing whitespace trimmed; a failing command contributes `name=exit <code>`.
+6. `versions`: sorted elements, one per `[versions]` command: `version <name>=<output>` (stdout+stderr, trailing whitespace trimmed) when it exits 0; otherwise under a different tag, so no output can imitate a failure: `version-fail <name> exit <code>`, `version-fail <name> exit timeout` (60 s) or `version-fail <name> signal <n>`.
 
 `mode` is `100644`, `100755`, `120000` or `160000` (a gitlink; its content is the commit id). `blob` is the git object id of the content, in the repository's object format. Untracked files ignored by git never match, also not as computed paths; tracked files always match.
 
 Sources of the blob ids:
 
-- worktree (`run`, `plan`, `file`, `which`): the content of every matched file, hashed by vouch the way git hashes a blob; tracked files and untracked files not ignored are included. Assume-unchanged and skip-worktree flags are ignored.
-- index (`status` for `pre-commit`): `git ls-files -s`.
+- worktree (`run`, `plan`, `file`, `which`): the content of every matched file, hashed as `git hash-object --path=<path>` would (attributes and clean filters applied; a symlink by its target, a gitlink by the commit id); tracked files and untracked files not ignored are included. If `core.fileMode` is false, a tracked file takes the mode of the index. A gitlink whose submodule has uncommitted changes (`git status --porcelain` not empty) is an error for each matching check: `submodule <path> has uncommitted changes`. Assume-unchanged flags are ignored; a skip-worktree file absent on disk takes its index blob and mode.
+- index (`status` for `pre-commit`): `git ls-files -s` (of `GIT_INDEX_FILE` when the hook has one); intent-to-add entries count as absent.
 - commit (`status <ref>`, the gate): `git ls-tree -r <commit>`, no checkout.
 
 A file deleted in the worktree, or absent from the index or commit, is not in the list: deleting or adding a matched file changes the fingerprint. The same content gives the same fingerprint from every source. Gate-time `[env]` and `[versions]` are evaluated in the environment of the hook; a mismatch with the run's values changes the fingerprint, and the gate refuses (fail closed).
@@ -140,7 +140,7 @@ A file deleted in the worktree, or absent from the index or commit, is not in th
 
 ## 3. Record
 
-RF-REC-1, RN-EVT-1. Directory: `<git-common-dir>/vouch/` (in the main checkout the common dir is `.git` inside it), or the value of `vouch.recordDir`. vouch reads `vouch.branch` and `vouch.recordDir` only with `git config --file <git-common-dir>/config`, and every git call vouch makes clears `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_DIR` and the like. No environment variable and no `vouch.toml` key changes the directory. `hooks install` creates it with mode `0700`; any later command verifies it (section 9). The record is `record.jsonl` (mode `0600`) in it.
+RF-REC-1, RN-EVT-1. Directory: `<git-common-dir>/vouch/` (in the main checkout the common dir is `.git` inside it), or the value of `vouch.recordDir`. vouch reads `vouch.branch` and `vouch.recordDir` only with `git config --file <git-common-dir>/config`, and every git call vouch makes clears `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_REPLACE_REF_BASE`, `GIT_DIR` and the like, and sets `GIT_NO_REPLACE_OBJECTS=1`. No environment variable and no `vouch.toml` key changes the directory. `hooks install` creates it with mode `0700`; any later command verifies it (section 9). The record is `record.jsonl` (mode `0600`) in it.
 
 One JSON object per line, one `write` call on an `O_APPEND` file, at most 4096 bytes (a record line has fixed-size fields, so it is under 512 bytes):
 
@@ -311,6 +311,7 @@ Known v1 limits, stated plainly:
 
 - A check command from an editable `vouch.toml` runs outside the sandbox and could write the record; vouch does not defend against a malicious config.
 - `git -c core.hooksPath=...` and its environment forms (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`) bypass the hooks.
+- Replace refs (`git replace`) do not fool the gate: every git call vouch makes sets `GIT_NO_REPLACE_OBJECTS=1` and clears `GIT_REPLACE_REF_BASE`.
 - In the main checkout the common dir is `.git` inside it; only the deny rule protects it there.
 
 Documented deny rule: the sandbox must allow no write to the directories `<git-common-dir>/vouch` and `<git-common-dir>/hooks` themselves and their contents, `<git-common-dir>/config`, `<git-common-dir>/config.worktree` and `<git-common-dir>/worktrees/*/config.worktree` (for Claude Code: `Edit` deny rules and sandbox write denies on these paths). Accepted cost: agents cannot write the common git config (no `git push -u`, `git branch -u`, automatic upstream); the orchestrator or a human does that. The only way to change the record is running `vouch` outside the sandbox. `vouch doctor` checks `core.hooksPath`, the hooks, and the permissions of the record directory.

@@ -2,6 +2,10 @@ mod cli;
 // Most of the config API is used by later commands.
 #[allow(dead_code)]
 mod config;
+#[allow(dead_code)]
+mod fingerprint;
+#[allow(dead_code)]
+mod process;
 mod repo;
 // Used by the run command once the executor exists.
 #[allow(dead_code)]

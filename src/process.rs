@@ -1,0 +1,313 @@
+//! Run a shell command in its own process group with a timeout.
+
+use crate::repo::clear_git_env;
+use std::io::Read;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Time between SIGTERM and SIGKILL of a timed-out group.
+pub const KILL_GRACE: Duration = Duration::from_secs(5);
+/// How long to wait for the pipes to close once the group is dead.
+const PIPE_DRAIN: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Exit(i32),
+    /// Killed by this signal.
+    Signal(i32),
+    Timeout,
+}
+
+#[derive(Debug)]
+pub struct Output {
+    pub status: Status,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// `sh -c script` in `cwd`: stdin is `/dev/null`, the git environment is
+/// cleared, the group is killed when the leader ends, so no background
+/// process outlives the call. With `merge_stderr`, stderr joins stdout.
+pub fn run_sh(
+    script: &str,
+    cwd: &Path,
+    timeout: Duration,
+    merge_stderr: bool,
+) -> Result<Output, String> {
+    run_sh_in(&LIVE, script, cwd, timeout, merge_stderr)
+}
+
+/// The process groups of the commands that are running now.
+pub struct Registry(Mutex<Vec<libc::pid_t>>);
+
+static LIVE: Registry = Registry(Mutex::new(Vec::new()));
+
+impl Registry {
+    fn add(&self, pgid: libc::pid_t) {
+        if let Ok(mut s) = self.0.lock() {
+            s.push(pgid);
+        }
+    }
+
+    fn remove(&self, pgid: libc::pid_t) {
+        if let Ok(mut s) = self.0.lock() {
+            s.retain(|p| *p != pgid);
+        }
+    }
+
+    fn signal_all(&self, sig: libc::c_int) {
+        if let Ok(s) = self.0.lock() {
+            for pgid in s.iter() {
+                signal_group(*pgid, sig);
+            }
+        }
+    }
+
+    /// SIGTERM to every live group.
+    pub fn terminate_all(&self) {
+        self.signal_all(libc::SIGTERM);
+    }
+
+    /// SIGKILL to every live group.
+    pub fn kill_all(&self) {
+        self.signal_all(libc::SIGKILL);
+    }
+}
+
+/// SIGTERM to every group of a command that `run_sh` is running (for Ctrl-C;
+/// the caller waits the grace period and calls `kill_all`).
+pub fn terminate_all() {
+    LIVE.terminate_all();
+}
+
+/// SIGKILL to every group of a command that `run_sh` is running.
+pub fn kill_all() {
+    LIVE.kill_all();
+}
+
+fn run_sh_in(
+    registry: &Registry,
+    script: &str,
+    cwd: &Path,
+    timeout: Duration,
+    merge_stderr: bool,
+) -> Result<Output, String> {
+    let script = if merge_stderr {
+        format!("exec 2>&1\n{script}")
+    } else {
+        script.to_string()
+    };
+    let mut cmd = Command::new("sh");
+    clear_git_env(&mut cmd);
+    cmd.arg("-c")
+        .arg(&script)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run sh: {e}"))?;
+    let pgid = child.id() as libc::pid_t;
+    registry.add(pgid);
+    let out = child.stdout.take().map(Capture::start);
+    let err = child.stderr.take().map(Capture::start);
+
+    let status = wait_leader(&mut child, pgid, timeout);
+    registry.remove(pgid);
+    let status = status?;
+    // The leader is gone; nothing it started may stay.
+    signal_group(pgid, libc::SIGKILL);
+    Ok(Output {
+        status,
+        stdout: out.map(Capture::finish).unwrap_or_default(),
+        stderr: err.map(Capture::finish).unwrap_or_default(),
+    })
+}
+
+fn signal_group(pgid: libc::pid_t, sig: libc::c_int) {
+    // SAFETY: killpg only sends a signal; an error (the group is gone) is fine.
+    unsafe {
+        libc::killpg(pgid, sig);
+    }
+}
+
+fn wait_leader(child: &mut Child, pgid: libc::pid_t, timeout: Duration) -> Result<Status, String> {
+    let start = Instant::now();
+    let mut term_at: Option<Instant> = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                return Ok(if term_at.is_some() {
+                    Status::Timeout
+                } else if let Some(c) = st.code() {
+                    Status::Exit(c)
+                } else {
+                    Status::Signal(st.signal().unwrap_or(0))
+                });
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("cannot wait for sh: {e}")),
+        }
+        match term_at {
+            None if start.elapsed() > timeout => {
+                signal_group(pgid, libc::SIGTERM);
+                term_at = Some(Instant::now());
+            }
+            Some(t) if t.elapsed() > KILL_GRACE => {
+                signal_group(pgid, libc::SIGKILL);
+            }
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Collects a pipe on a thread; `finish` does not wait for a pipe that a
+/// process outside the group keeps open.
+struct Capture {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Capture {
+    fn start<R: Read + Send + 'static>(mut pipe: R) -> Capture {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let (tx, done) = std::sync::mpsc::channel();
+        let b = Arc::clone(&buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut v) = b.lock() {
+                    v.extend_from_slice(&chunk[..n]);
+                }
+            }
+            let _ = tx.send(());
+        });
+        Capture { buf, done }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let _ = self.done.recv_timeout(PIPE_DRAIN);
+        self.buf.lock().map(|v| v.clone()).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(script: &str, timeout: Duration) -> Output {
+        run_sh(script, Path::new("."), timeout, false).unwrap()
+    }
+
+    #[test]
+    fn captures_output_and_status() {
+        let o = run("echo out; echo err >&2; exit 3", Duration::from_secs(10));
+        assert_eq!(o.status, Status::Exit(3));
+        assert_eq!(o.stdout, b"out\n");
+        assert_eq!(o.stderr, b"err\n");
+        let m = run_sh(
+            "echo out; echo err >&2",
+            Path::new("."),
+            Duration::from_secs(10),
+            true,
+        )
+        .unwrap();
+        assert_eq!(m.stdout, b"out\nerr\n");
+        let s = run("kill -9 $$", Duration::from_secs(10));
+        assert_eq!(s.status, Status::Signal(9));
+    }
+
+    #[test]
+    fn background_process_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let t = Instant::now();
+        let script = format!("sleep 900 & echo $! > {}; echo 1", pidfile.display());
+        let o = run(&script, Duration::from_secs(30));
+        assert_eq!(o.status, Status::Exit(0));
+        assert_eq!(o.stdout, b"1\n");
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        // The background process is dead once run_sh has returned.
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_dead(pid);
+    }
+
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// A killed child can stay a zombie for a moment until init reaps it.
+    fn wait_dead(pid: i32) {
+        let start = Instant::now();
+        while alive(pid) && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(pid), "background process still running");
+    }
+
+    #[test]
+    fn terminate_all_kills_registered_groups() {
+        static REG: Registry = Registry(Mutex::new(Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 900 & echo $! > {}; sleep 900", pidfile.display());
+        let t = std::thread::spawn(move || {
+            run_sh_in(
+                &REG,
+                &script,
+                Path::new("."),
+                Duration::from_secs(60),
+                false,
+            )
+            .unwrap()
+        });
+        let start = Instant::now();
+        while REG.0.lock().unwrap().is_empty() || !pidfile.exists() {
+            assert!(start.elapsed() < Duration::from_secs(5), "never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Give the shell time to write the pid.
+        std::thread::sleep(Duration::from_millis(100));
+        REG.terminate_all();
+        let o = t.join().unwrap();
+        assert_eq!(o.status, Status::Signal(15));
+        assert!(REG.0.lock().unwrap().is_empty());
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        wait_dead(pid);
+    }
+
+    #[test]
+    fn timeout_kills_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("sleep 900 & echo $! > {}; sleep 900", pidfile.display());
+        let o = run(&script, Duration::from_millis(300));
+        assert_eq!(o.status, Status::Timeout);
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let start = Instant::now();
+        while alive(pid) && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(pid), "grandchild still running");
+    }
+}
