@@ -9,54 +9,55 @@ Defined here once; the sections give the exact format and cite the ID.
 - RF-FP-1: A check runs only if its fingerprint has no recorded pass (section 2).
 - RF-FP-2: A pass from a dirty working tree counts; inputs are hashed again after the run and the result is discarded if they changed (sections 2, 5).
 - RF-REC-1: The record lives under the git common dir, is shared by all worktrees and is appended atomically (section 3).
-- RF-REC-2: A record that vouch cannot trust is refused with exit 2 (section 9).
+- RF-REC-2: A record dir or file that vouch cannot trust is refused with exit 2 (section 9).
 - RF-SCH-1: `after` orders only; `not_with` is symmetric; `exclusive` runs alone; none of them holds across runs (section 6).
-- RF-OUT-1: Output of a failing check in the tool result is at most 60 lines of at most 200 characters and under 12 KB (section 7).
+- RF-OUT-1: The stdout of one command stays under 12 KB; an excerpt has at most 60 lines of at most 200 characters (section 7).
 - RF-CLI-1: `--dir <path>` is accepted only as the last argument; elsewhere exit 2 (section 8).
 - RF-GATE-1: The protected branch moves only by fast-forward, gains no merge commit, and every gained commit passes `status` under both configs (section 9).
 - RF-GATE-2: The gate is enforced in `reference-transaction`; `--no-verify` does not skip it (section 9).
 - RN-EVT-1: Record and event-log lines are written with one `write` call of at most 4096 bytes on an `O_APPEND` file, so concurrent runs never interleave lines.
-- RN-FAST-1: Computing all fingerprints of a repository of about 1,400 files takes under 0.2 s warm.
-- RN-NOSHELL-1: No command needs a shell wrapper, `cd`, or a pipe.
+- RN-FAST-1: Computing all fingerprints of a repository of about 1,400 files takes under 0.2 s warm, measured on the dev Mac without `computed` and `[versions]` commands.
+- RN-NOSHELL-1: Every command of the plan's table is exercised in an integration test as a direct exec (no shell), from an unrelated cwd, with `--dir` last.
 
 ## 1. `vouch.toml`
 
-One file at the top directory of a worktree, TOML only. `--config <file>` replaces the path. For a commit other than the checkout, the config is read with `git show <commit>:vouch.toml`. Unknown keys, wrong types, unknown check names in `after`/`not_with`/`covers`, an `after` cycle, a `covers` cycle, a duplicate name, `jobs = 0`, or an invalid glob or regex: exit 2 with the message `vouch: vouch.toml: <problem>`. A glob matching no file is a warning only: `vouch: warning: check <name>: input <glob> matches no file`.
+One file at the top directory of a worktree, TOML only. `--config <file>` (for `run` and `plan` only; a path inside the repository) replaces it; the gate never uses it. For a commit other than the checkout, the config is read with `git show <commit>:vouch.toml`. Problems (exit 2, message `vouch: vouch.toml: <problem>`): unknown keys, wrong types, unknown names in `after`/`not_with`/`covers`, a cycle in `after` or `covers`, a duplicate name, `jobs = 0`, `keep_runs < 1`, an invalid glob, regex or duration. A glob matching no file is a warning only: `vouch: warning: check <name>: input <glob> matches no file`.
 
 Top-level keys (all optional):
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `[run] jobs` | integer >= 1 or `"auto"` | `"auto"` | parallel slots; `auto` = available CPU cores |
-| `[run] fail_fast` | bool | `false` | on the first failure, running checks are killed (not recorded), unstarted checks are "not run" |
-| `[run] keep_runs` | integer | `10` | run-log folders kept per worktree |
+| `[run] fail_fast` | bool | `false` | on the first failure, running checks are killed (`killed`, not recorded), unstarted checks are `not_run` |
+| `[run] keep_runs` | integer >= 1 | `10` | run-log folders kept per worktree |
+| `[run] keep_days` | integer >= 1 | `90` | `prune` drops record lines older than this |
 | `[run] fail_patterns` | regex list | `["--- FAIL", "^FAIL", "panic:", "✘", "×", "(?i)\\berror\\b"]` | lines named in a failure excerpt |
 | `[run] warn_patterns` | regex list | `["(?i)\\bwarning\\b"]` | lines shown for a pass (at most 20) |
-| `[global] inputs` | glob list | `[]` | files that change every fingerprint; the config file is always one |
-| `[env] <NAME>` | `true` | | the value of this environment variable is an input (unset counts as an empty, marked value) |
+| `[global] inputs` | glob list | `[]` | files that change every fingerprint |
+| `[env] <NAME>` | `true` | | the value of this environment variable is an input (unset is its own value) |
 | `[versions] <name>` | command string | | the stdout+stderr of this command is an input |
-| `[gate] branch` | string | `"main"` | the protected branch |
+| `[gate] branch` | string | `"main"` | the protected branch; `hooks install` copies it to `git config vouch.branch` |
 | `[gate] direct_paths` | glob list | `[]` | paths a direct commit on the protected branch may touch (section 9) |
 | `[check.<name>]` | table | | one check; `<name>` matches `[a-z0-9][a-z0-9_-]*` |
 
-Keys of `[check.<name>]`. `run` or `on_file` (or both) is required.
+Keys of `[check.<name>]`. `run` or `on_file` (or both) is required. Commands (`run`, `on_file`, `require`, `computed`, `[versions]`) execute via `sh -c`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `run` | string | | shell command (`sh -c`) in the top directory of the worktree |
+| `run` | string | | command in the top directory of the worktree |
 | `inputs` | glob list | `[]` | repo-relative globs; `**` crosses directories; a leading `!` excludes; evaluated in order, the last match wins |
-| `on_file` | string | | per-file command for `vouch file`; `{file}` is replaced by the quoted path; matched against `inputs` |
+| `on_file` | string | | per-file command for `vouch file`; `{file}` is replaced by the shell-quoted path; matched against `inputs` |
 | `manual` | bool | `false` | runs only when named (`--only`) or with `--all`; not required by `status` |
-| `covers` | name list | `[]` | if this and a covered check are both selected, only this one runs; the covered check counts as passed when this one has a pass at the same commit |
-| `findings_exit` | integer | none | exit code meaning "findings"; counts as a pass for the gate, `vouch` still exits 1 |
-| `require` | string | none | precondition command; non-zero exit: nothing runs, nothing is recorded, exit 2 |
-| `timeout` | duration (`"90s"`, `"10m"`) | `"30m"` | kill after this |
-| `retries` | integer | `0` | extra attempts after a failure |
+| `covers` | name list | `[]` | see section 5 |
+| `findings_exit` | integer | none | exit code meaning "findings": counts as a pass for the gate, `vouch` still exits 1 |
+| `require` | string | none | precondition command (section 5) |
+| `timeout` | duration (`30s`, `10m`, `1h`) | `30m` | kill after this |
+| `retries` | integer >= 0 | `0` | extra attempts after a failure |
 | `after` | name list | `[]` | start only after these finished, if they run in this run |
 | `not_with` | name list | `[]` | never at the same time as these (both directions) |
 | `exclusive` | bool | `false` | runs alone |
 | `weight` | integer >= 1 | `1` | slots taken against `jobs`; capped at `jobs` |
-| `computed` | string | none | command printing extra input paths, one per line, repo-relative; run in the top directory of the worktree (for a ref other than the checkout: in a temporary `git archive` export under `$TMPDIR`) |
+| `computed` | string | none | command printing extra input paths, one per line, repo-relative, run in the top directory of the worktree (for `status <ref>` of another commit: in a temporary `git archive` export under the temp root) |
 
 Example:
 
@@ -66,7 +67,7 @@ jobs = "auto"
 fail_fast = false
 
 [global]
-inputs = ["vouch.toml", "go.mod", "go.sum", "web/pnpm-lock.yaml", "rust-toolchain.toml"]
+inputs = ["go.mod", "go.sum", "web/pnpm-lock.yaml", "rust-toolchain.toml"]
 
 [env]
 GOFLAGS = true
@@ -80,7 +81,7 @@ branch = "main"
 direct_paths = ["docs/**", "*.md"]
 
 [check.fmt]
-run = "gofmt -l . | test -z \"$(cat)\""
+run = "test -z \"$(gofmt -l .)\""
 inputs = ["**/*.go"]
 on_file = "gofmt -l {file}"
 
@@ -95,7 +96,6 @@ after = ["fmt"]
 [check.arch]
 run = "scripts/check-arch"
 inputs = ["internal/**/*.go"]
-covers = []
 
 [check.scripts-test]
 run = "scripts/run-script-tests"
@@ -111,89 +111,95 @@ exclusive = true
 require = "test $(df -k . | awk 'NR==2{print $4}') -gt 2000000"
 ```
 
+Temp files of vouch go under `$TMPDIR` (fallback `/tmp`); there is no config key for it.
+
 ## 2. Fingerprint
 
-RF-FP-1, RF-FP-2. A fingerprint is a SHA-256, written as 64 lowercase hex characters, of this byte stream in this order, each field as `<tag> <length> <bytes>\n`:
+RF-FP-1, RF-FP-2. A fingerprint is a SHA-256, 64 lowercase hex characters, of this byte stream, each field as `<tag> <length> <bytes>\n`, in this order:
 
 1. `tool`: the string `vouch-fp-1`.
-2. `def`: the resolved check definition: a JSON object of every key of the check with defaults filled in, keys sorted, no whitespace. `manual` and `weight` and `retries` are left out (they do not change what a pass means); the check name is included.
+2. `def`: the resolved check definition: a JSON object with only `run`, `inputs`, `computed`, `findings_exit` (defaults filled in), keys sorted, no whitespace. The check name, the config file itself and the other keys are not part of it.
 3. `global`: the sorted `(path, mode, blob)` triples of the files matched by `[global] inputs`.
-4. `files`: the sorted `(path, mode, blob)` triples of the files matched by the check's `inputs` plus the paths its `computed` command printed (those that exist).
+4. `files`: the sorted `(path, mode, blob)` triples of the files matched by the check's `inputs` plus the paths its `computed` command printed.
 5. `env`: sorted `NAME=value` (or `NAME unset`) of `[env]`.
-6. `versions`: sorted `name=output` of `[versions]` commands, trailing whitespace trimmed; a command that fails contributes `name=exit <code>`.
+6. `versions`: sorted `name=output` of `[versions]` commands, trailing whitespace trimmed; a failing command contributes `name=exit <code>`.
 
-`mode` is `100644`, `100755` or `120000`. `blob` is the git object id of the content, in the repository's object format.
+`mode` is `100644`, `100755`, `120000` or `160000` (a gitlink; its content is the commit id). `blob` is the git object id of the content, in the repository's object format. Files ignored by git never match, also not as computed paths.
 
-Where the blob ids come from (the source of the run):
+Sources of the blob ids:
 
-- worktree (default for `run`, `plan`, `file`): a tracked file is its working-tree content, hashed as git does (`git hash-object`) when its stat differs from the index, else the index id; untracked files not ignored by git are included; ignored files are never matched.
-- index (the `pre-commit` hook): `git ls-files -s`.
+- worktree (`run`, `plan`, `file`, `which`): the content of every matched file, hashed by vouch the way git hashes a blob; tracked files and untracked files not ignored are included. Assume-unchanged and skip-worktree flags are ignored.
+- index (`status` for `pre-commit`): `git ls-files -s`.
 - commit (`status <ref>`, the gate): `git ls-tree -r <commit>`, no checkout.
 
-A file deleted in the working tree, or absent from the index or commit, is not in the list: deleting a matched file changes the fingerprint, as does adding one. Config used by a fingerprint is the one of the same source (working file, index, or commit).
+A file deleted in the worktree, or absent from the index or commit, is not in the list: deleting or adding a matched file changes the fingerprint. The same content gives the same fingerprint from every source. Gate-time `[env]` and `[versions]` are evaluated in the environment of the hook; a mismatch with the run's values changes the fingerprint, and the gate refuses (fail closed).
 
-A fingerprint computed for a worktree and one computed for the commit that holds the same content are equal.
+### Both configs
+
+`run`, `plan` and `status` evaluate the union of the checks of the worktree's config and of the protected tip's config (`git show <branch>:vouch.toml`, branch from `git config vouch.branch`, default `main`), against the same content. A protected check whose `def` equals the local check of the same name is the same entry (one fingerprint). One with a different `def`, or one the local config lacks, is its own entry shown as `<name>@<branch>`, run with the protected definition (and its `after`, `not_with`, `weight` and the other keys) against the current content. `--only` and `--files` apply to both. A side without `vouch.toml` is judged by the other config only; neither has one: `status` and the gate refuse (exit 2 for `status`, refusal for the gate).
 
 ## 3. Record
 
-RF-REC-1, RN-EVT-1. Location: `<git-common-dir>/vouch/record.jsonl`, shared by all worktrees of a repository; never inside a worktree. Only the user environment variable `VOUCH_RECORD_DIR` replaces the directory; `vouch.toml` cannot (a branch must not move its own record). Directory mode `0700`, file `0600`.
+RF-REC-1, RN-EVT-1. Directory: `<git-common-dir>/vouch/` (in the main checkout the common dir is `.git` inside it), or the value of `git config vouch.recordDir` read from the common `config`. No environment variable and no `vouch.toml` key changes it. vouch creates the directory with mode `0700` (if it exists, it verifies it, section 9). The record is `record.jsonl` (mode `0600`) in it.
 
-One JSON object per line, one `write` call, under 1 KB:
+One JSON object per line, one `write` call on an `O_APPEND` file, at most 4096 bytes (a record line has fixed-size fields, so it is under 512 bytes):
 
 ```json
-{"v":1,"ts":"2026-12-08T10:15:00.123Z","check":"go-test","fp":"<64 hex>","outcome":"pass","flaky":false,"attempts":1,"secs":12.4,"run":"r-20261208T101500-a1b2c3","wt":"<worktree top dir>"}
+{"v":1,"ts":"2026-12-08T10:15:00.123Z","check":"go-test","fp":"<64 hex>","outcome":"pass","attempts":1,"secs":12.4,"run":"r-20261208T101500-a1b2c3","wt":"<worktree id>"}
 ```
 
-`outcome` is `pass`, `findings` or `fail`. A line with an unknown `v`, or that does not parse, is ignored on read and counted by `vouch doctor`.
+Outcomes recorded: `pass`, `flaky`, `findings`, `covered`, `fail`, `timeout`. A check has a pass for a fingerprint if a line has that `check` (its name without `@branch`), that `fp`, and outcome `pass`, `flaky`, `findings` or `covered`. A later `fail` does not remove it. A short write or a write error fails the command with exit 2. Readers ignore a line that does not parse, has an unknown `v`, or is the last line without a newline; `vouch doctor` counts them.
 
-Lookup: the in-memory index of `(check, fp)` built by reading the file once per command. A check has a pass for a fingerprint if at least one line has that `check`, that `fp` and `outcome` of `pass` or `findings`. A later `fail` line does not remove an earlier pass (the same inputs passed once). `flaky` is `true` on a line whose pass came on attempt 2 or later; it stays a pass.
+Locking: appenders hold a shared `flock` on `<dir>/lock` during the append; `prune` rewrites `record.jsonl` (temp file in the same directory, rename) holding an exclusive `flock`, and drops lines older than `[run] keep_days`.
 
-A result is recorded only when the run was not discarded (section 5) and the check was not run with `--only` on inputs that changed meanwhile. `--only` and `--all` results are recorded.
+`--only` and `--all` results are recorded. A result is recorded only when it was not discarded (section 5).
 
 ## 4. Run logs and event log
 
-Run logs: `<git-common-dir>/vouch/logs/<worktree-id>/<run-id>/<check>.log` (stdout and stderr interleaved, plus one header line `# vouch: <command>`). `<worktree-id>` is the first 12 hex characters of the SHA-256 of the worktree top directory. Run id: `r-<UTC yyyymmddThhmmss>-<6 hex>`. After a run, only the newest `[run] keep_runs` folders of that worktree stay. `vouch prune` removes folders of worktrees that no longer exist. A failure output names the log path; `vouch log` prints the excerpt again.
+Run logs: `<dir>/logs/<worktree-id>/<run-id>/<check>.log` (stdout and stderr interleaved, first line `# vouch: <command>`). `<worktree-id>` is the first 12 hex characters of the SHA-256 of the worktree top directory. Run id: `r-<UTC yyyymmddThhmmss>-<6 hex>`. A run folder gets an empty `done` file when the run ends. After a run, only the newest `keep_runs` folders with a `done` marker of that worktree stay; folders without a marker are never deleted. `vouch prune` also removes folders of worktrees that no longer exist. Hint files `<dir>/hints/<check>.json` are written through a temp file and rename.
 
-Event log: `<git-common-dir>/vouch/events.jsonl`, append-only, same rules as the record (RN-EVT-1). Common fields: `v` (1), `ts`, `kind`, `wt`. Kinds:
+Event log: `<dir>/events.jsonl`, append-only, same write rule as the record (RN-EVT-1). Common fields: `v` (1), `ts`, `kind`, `wt`. A line that would exceed 4096 bytes has its longest fields cut and `"truncated":true`. Outcome values everywhere (record, events, text, JSON): `pass`, `flaky`, `findings`, `fail`, `timeout`, `discarded`, `not_run`, `killed`, `covered`, `cached`, and `missing` (only in `status`). Kinds:
 
 | `kind` | Further fields |
 |---|---|
-| `run_start` | `run`, `cmd` (the vouch command), `checks` (selected names), `source` |
-| `check_end` | `run`, `check`, `fp`, `outcome` (`ok`, `fail`, `findings`, `cached`, `not_run`, `discarded`), `flaky`, `attempts`, `secs`, `log` |
+| `run_start` | `run`, `cmd`, `source` (`worktree`, `index`, `commit`), `checks` (names selected to run) |
+| `check_start` | `run`, `check`, `fp`, `attempt` |
+| `check_end` | `run`, `check`, `fp`, `outcome`, `attempts`, `secs`, `log` (a `cached` result has `secs` 0 and no `log`) |
 | `run_end` | `run`, `verdict` (`pass`, `fail`), `exit`, `secs` |
-| `gate` | `hook` (`reference-transaction` or `pre-commit`), `ref`, `old`, `new`, `decision` (`allowed`, `refused`), `reason` (empty when allowed) |
+| `gate` | `hook`, `ref`, `old`, `new`, `decision` (`allowed`, `refused`), `reason` (empty when allowed); for `pre-commit`: `ref` is the protected branch, `old` is HEAD, `new` is null |
 
-A `cached` result writes a `check_end` with `secs` 0. `vouch events [--since <time>] [--json]` prints them: human form `<ts> <kind> <key=value ...>`; `--json` prints the lines unchanged. `--since` takes an RFC 3339 time or a duration such as `2h`.
+Gate events are written best effort: when the event log is not writable (a hook runs in the agent's sandbox), the decision goes to stderr only and stays the same. `vouch events [--since <time>] [--json]` prints events: human form `<ts> <kind> <key=value ...>`; `--json` prints the lines unchanged. `--since` takes an RFC 3339 time or a duration (`2h`, `3d`).
 
 ## 5. Execution
 
 - A check runs as `sh -c <run>` in its own process group (`setsid`); stdin is `/dev/null`; the environment is the caller's.
-- On timeout, on Ctrl-C (SIGINT or SIGTERM to vouch), and on `fail_fast`: SIGTERM to the group, SIGKILL after 5 s. A timed-out check is `fail` with the note `timed out after <timeout>`. After Ctrl-C vouch records nothing for killed checks, prints the summary of what finished, and exits 1.
-- Retries: a failed check (not `findings`, not a timeout) runs again up to `retries` times. A pass on attempt `n` >= 2 is a pass with `flaky: true`, shown as `ok` plus the note `flaky (passed on attempt <n>)`. All attempts write to the same log, separated by a line `# vouch: attempt <n>`.
-- After a check ends, its fingerprint is computed again from the same source. If it differs, the result is `discarded`: nothing is recorded, the line shows `discarded` with the note `inputs changed during the run`, and the verdict is `fail` (exit 1).
-- `require` runs before any check starts; the first failing one prints `vouch: precondition for <name> failed: <command>` and exits 2.
-- `run` selects the non-manual checks with no pass for their current fingerprint (`--only`: exactly these, any, cache ignored; `--all`: all including manual, cache ignored; `--files`: the smart run limited to checks whose `inputs` match a path). A covered check is shown `covered` when its coverer is selected.
+- On timeout, on Ctrl-C (SIGINT or SIGTERM to vouch) and on `fail_fast`: SIGTERM to the group, SIGKILL after 5 s. A timed-out check is `timeout` (a failure, note `after <timeout>`). Ctrl-C ends the run with `killed` for running checks and `not_run` for unstarted ones; nothing is recorded for them; the summary is printed; exit 1.
+- Retries: a `fail` (not `timeout`, not `findings`) runs again up to `retries` times. A pass on attempt `n` >= 2 is `flaky` (a pass; shown with the note `passed on attempt <n>`). All attempts write to the same log, separated by `# vouch: attempt <n>`.
+- After a check ends, its fingerprint is computed again from the same source. If it differs, the result is `discarded`: nothing is recorded, the note is `inputs changed during the run`, the verdict is `fail`.
+- `require` commands run for every check that will run (not for cached ones), in declaration order, before any check starts. The first failing one prints `vouch: precondition for <name> failed: <command>`, exits 2, and nothing runs or is recorded.
+- `run` selects the non-manual entries with no pass for their fingerprint. `--only <names>`: exactly these, cache ignored. `--all`: every entry including manual, cache ignored. `--files <path>...`: the smart run limited to checks whose `inputs` match a path.
+- `covers`: if the covering and a covered check are both selected, only the covering one runs. When it passes, vouch records `covered` for the covered check under that check's own fingerprint; later runs treat it as cached like any pass. The user asserts the coverage: a covering check that does not read the covered check's inputs is a config error vouch cannot detect. A covered check that is not selected is unaffected. Coverage is per config entry (the protected entry is covered only by a protected entry).
 
 ## 6. Scheduler
 
 RF-SCH-1.
 
-- `jobs` slots; a check takes `weight` slots (at most `jobs`); it starts when enough slots are free and no rule below blocks it. Start order among ready checks: declaration order in the file.
-- `after`: a check starts once every listed check that is selected in this run has finished. A listed check that is not selected (cached, manual not named) does not wait. If a predecessor ended `fail` or `discarded`, or was itself "not run", the dependent is "not run" (note `after <name> failed`) and is not recorded. A predecessor with `findings` does not block.
+- `jobs` slots; a check takes `weight` slots (at most `jobs`). Ready checks are considered in declaration order; a check that cannot start now (slots, `exclusive`, `not_with`) does not hold up later ready checks.
+- `after`: a check starts once every listed check that is selected in this run has finished. A listed check that is not selected (cached, manual not named) does not wait; one that is `covered` by a selected check waits for the covering check. If a predecessor ended `fail`, `timeout`, `discarded`, `killed` or `not_run`, the dependent is `not_run` (note `after <name> failed`, not recorded). `findings` does not block.
 - `not_with`: two checks with a `not_with` link in either direction never run at the same time.
 - `exclusive`: runs when nothing else runs; nothing starts while it runs.
-- `fail_fast`: see section 1. Without it, independent checks keep running after a failure.
-- Nothing is shared with other runs: two simultaneous runs ignore each other's conflicts.
+- `fail_fast`: section 1. Without it, independent checks keep running after a failure.
+- Nothing is shared with other runs.
 
 ## 7. Output
 
-Plain text without colour when not a terminal. Every line of the tool result is at most 200 characters (longer: cut and `…`). `--quiet` prints only the verdict line.
+Plain text, no colour when not a terminal. `--quiet` prints only the verdict line. All path arguments (`--files`, `file`, `which`, `--config`) are relative to `--dir` if given, else the cwd; paths in output are absolute where they name a file the agent may open.
 
 ### `run`
 
 ```
-vouch: run r-20261208T101500-a1b2c3: 3 to run, 2 cached
-ok        fmt         1.2s
+vouch: run r-20261208T101500-a1b2c3: 6 selected, 2 cached
+pass      fmt         1.2s
 fail      go-test     12.4s
     | --- FAIL: TestX (0.00s)
     |     x_test.go:12: want 1, got 2
@@ -201,99 +207,112 @@ fail      go-test     12.4s
     | ... the last 20 of 140 lines:
     | <tail lines>
     log: /path/to/go-test.log
-ok        tsc         4.0s   flaky (passed on attempt 2)
+flaky     tsc         4.0s   passed on attempt 2
 findings  lint        3.1s   exit 3
 cached    clippy      -
-not run   e2e         -      after go-test failed
-covered   arch        -      by go-test
-vouch: fail: 1 failed (go-test), 1 findings (lint), 1 not run, 2 cached (13.1s)
+not_run   e2e         -      after go-test failed
+covered   arch        1.0s   by go-test
+vouch: fail: 1 fail (go-test), 1 findings (lint), 1 not_run, 2 cached (13.1s)
 ```
 
-- Line: `<outcome padded to 8> <name padded to the longest name> <seconds>s` (`-` for cached, not run, covered), then an optional note after three spaces. Outcomes: `ok`, `fail`, `findings`, `cached`, `not run`, `covered`, `discarded`.
-- Lines of an ok check that match `warn_patterns` follow, indented as `    | `, at most 20, then `    | ... <n> more lines that name a warning`.
-- RF-OUT-1. For `fail` and `findings`: matching lines of `fail_patterns` (the first 30), then the tail so that the excerpt has at most 60 lines; skipped runs are marked by `... <n> more lines that name a failure` and `... the last <k> of <n> lines:`. If the excerpt exceeds 11,000 bytes, the tail shrinks first, then the matching lines. Then `    log: <absolute path>`.
-- Verdict line, always last: `vouch: pass: <counts> (<secs>s)` or `vouch: fail: <counts> (<secs>s)`; counts are the non-zero ones of `<n> failed (<names>)`, `<n> findings (<names>)`, `<n> not run`, `<n> discarded`, `<n> ok`, `<n> cached`, joined by `, `. Nothing to run: `vouch: pass: nothing to run, <n> cached (0.0s)`.
-- Exit: 0 `pass` with no findings; 1 any `fail`, `findings`, `discarded` or Ctrl-C; 2 usage, config or precondition.
+- Line: `<outcome padded to 9> <name padded to the longest name> <seconds>s` (`-` for `cached` and `not_run`), then an optional note after three spaces. The name of a protected-config entry is `<name>@<branch>`.
+- Lines of a passing check that match `warn_patterns` follow, as `    | <line>`, at most 20, then `    | ... <n> more lines that name a warning`.
+- RF-OUT-1. For `fail`, `timeout` and `findings`: the first 30 lines matching `fail_patterns`, then tail lines so the excerpt has at most 60 lines; skipped parts are marked as in the example. Each line is cut to 200 characters with `…`. Then `    log: <absolute path>`. The whole stdout of the command stays under 12 KB: excerpts share that budget in check order (a pass's warning lines count too); when it is used up, each further check prints its line plus `    | ... more: vouch log <check>`. In `--json` the `excerpt` arrays follow the same budget.
+- Verdict line, last: `vouch: pass: <counts> (<secs>s)` or `vouch: fail: <counts> (<secs>s)`. Counts are the non-zero ones of `<n> <outcome>` in the order `fail`, `timeout`, `discarded`, `killed`, `findings`, `not_run`, `flaky`, `pass`, `covered`, `cached`, joined by `, `; the first three, `killed` and `findings` list names. Nothing to run: `vouch: pass: nothing to run, <n> cached (0.0s)`. A run with `findings` and no failure is `vouch: pass:` with exit 1.
+- Exit: 0 pass; 1 any `fail`, `timeout`, `discarded`, `killed`, `findings`; 2 usage, config, precondition, runtime error.
 
 ### `plan`
 
 ```
 vouch plan: 2 to run, 3 cached, 1 manual
-run     go-test   internal/server/x.go changed
-run     tsc       no pass recorded
-cached  fmt       passed 2026-12-08T10:15:00Z
-manual  e2e
-covered arch      by go-test
+run      go-test   internal/server/x.go changed
+run      tsc       no pass recorded
+cached   fmt       passed 2026-12-08T10:15:00Z
+manual   e2e
+covered  arch      by go-test
 ```
 
-Line: `<action padded to 7> <name padded> <reason>`. Reasons for `run`: `<path> changed` (up to 3 paths, then `and <n> more`; also `added`, `removed` as `<path> added`), `config changed`, `global input <path> changed`, `env <NAME> changed`, `version <name> changed`, or `no pass recorded`. The reasons compare with the hint file `<git-common-dir>/vouch/hints/<check>.json` written after each run (the file map and component digests of the last fingerprint); the hint is untrusted and never decides a pass. `plan --branch [--base <ref>]` ignores the cache and lists as `run` every check whose inputs match a file changed since `merge-base <base> HEAD`, with `<path> changed`. Exit 0 always (2 on errors).
+Line: `<action padded to 8> <name padded> <reason>`. Reason kinds for `run` (JSON `kind`): `changed` (`<path> changed`, `added`, `removed`; up to 3 paths, then `and <n> more`), `definition` (`definition changed`), `global` (`global input <path> changed`), `env` (`env <NAME> changed`), `version` (`version <name> changed`), `none` (`no pass recorded`). They compare with the hint file written after each run (file map and component digests of the last fingerprint of that check); the hint is untrusted and never decides a pass. `plan --branch [--base <ref>]` ignores the cache and lists as `run` every check whose inputs match a file changed since `merge-base <base> HEAD`, reason `changed`. Exit 0 (2 on errors).
 
 ### `status [<ref>]` (default `HEAD`)
 
 ```
-missing  go-test   protected branch config
-missing  tsc       commit config
-vouch status: fail: 2 of 14 checks without a pass at 1a2b3c4 (go-test, tsc)
+missing   go-test         protected branch config
+missing   tsc             commit config
+vouch status: fail: 2 of 14 entries missing at 1a2b3c4 (go-test, tsc)
 ```
 
-One `missing` line per check lacking a pass (`<outcome padded to 8> <name> <config>`; `<config>` is `protected branch config` or `commit config`). Verdict `vouch status: pass: <n> checks passed at <short sha>`. Exit 0 or 1. The two configs are those of section 9.
+One line per entry (check, config) that is `missing`; identical definitions collapse into one entry; counts are over entries. Line: `<outcome padded to 9> <name> <config>` with config `protected branch config` or `commit config`. Verdict on pass: `vouch status: pass: <n> entries passed at <short sha>`. A check that passed shows no line. Exit 0 pass, 1 missing, 2 error.
 
-### `which <path>...`
+### `which`, `file`, `list`, others
 
-One line per path and check: `<path>: run <name> (<glob>)` or `<path>: file <name> (<glob>)`; none: `<path>: no check`. `<glob>` is the last matching positive glob. Exit 0.
-
-### `file <path>...`
-
-For each path, each check with `on_file` whose `inputs` match: `ok <name> <path> <secs>s` or `fail <name> <path> <secs>s` followed by the excerpt of section 7 (`run`) without a `log:` line (the output is not kept), then `vouch file: pass` or `vouch file: fail`. No match: `vouch file: no check for <path>`, pass. Never cached, never recorded. Exit 0/1.
+- `which <path>...`: per path and check one line `<path>: run <name> (<glob>)` or `<path>: file <name> (<glob>)`; none: `<path>: no check`. `<glob>` is the last matching positive glob. Exit 0.
+- `file <path>...`: per path and check with `on_file` whose `inputs` match, `pass <name> <path> <secs>s` or `fail <name> <path> <secs>s` plus the excerpt (no `log:` line, output is not kept), then `vouch file: pass` or `vouch file: fail`. No match: `vouch file: no check for <path>`, pass. Never cached, never recorded. Exit 0/1.
+- `list`: one line `<name> <manual|-> <last outcome for the current fingerprint or -> after=<names> not_with=<names> timeout=<d>`. Exit 0.
+- Exit codes of the others: 0 ok; 1 problems found (`config check` with errors, `doctor` with problems); 2 usage or runtime error. Gate hooks fail closed on any error.
 
 ### `--json`
 
-`run`, `plan` and `status` print one JSON object (one line) and nothing else on stdout. Field names are fixed; `schema` is `1` and only changes with a breaking change. Optional fields are `null`, never absent.
+Valid on every command: one JSON object on one line, nothing else on stdout. Every object has `"version":1` and `"command"`; field names are fixed; optional fields are `null`, never absent. On any error stdout is `{"version":1,"command":"<c>","error":{"exit":2,"message":"..."}}`. Commands without a shape below print `{"version":1,"command":"<c>","ok":true,"message":"..."}` (`ok` false when the exit is 1).
 
 ```json
-{"schema":1,"command":"run","run":"r-...","verdict":"fail","exit":1,"secs":13.1,
- "checks":[{"name":"go-test","outcome":"fail","secs":12.4,"fp":"<64 hex>","flaky":false,"attempts":1,
+{"version":1,"command":"run","run":"r-...","verdict":"fail","exit":1,"secs":13.1,
+ "checks":[{"check":"go-test","config":"local","outcome":"fail","secs":12.4,"fp":"<64 hex>","attempts":1,
             "note":null,"log":"/path","excerpt":["--- FAIL: TestX"]}]}
-{"schema":1,"command":"plan","branch":false,
- "checks":[{"name":"go-test","action":"run","reason":"internal/x.go changed","fp":"<64 hex>"}]}
-{"schema":1,"command":"status","ref":"HEAD","commit":"<40 hex>","verdict":"fail","exit":1,
- "missing":[{"check":"go-test","config":"protected"}],
- "checks":[{"name":"go-test","config":"protected","pass":false,"fp":"<64 hex>"}]}
+{"version":1,"command":"plan","branch":false,
+ "checks":[{"check":"go-test","config":"local","action":"run","fp":"<64 hex>",
+            "reason":{"kind":"changed","paths":["internal/x.go"]}}]}
+{"version":1,"command":"status","ref":"HEAD","commit":"<40 hex>","verdict":"fail","exit":1,
+ "checks":[{"check":"go-test","config":"protected","outcome":"missing","fp":"<64 hex>"}]}
+{"version":1,"command":"which","paths":[{"path":"a.go","run":[{"check":"go-test","glob":"**/*.go"}],"file":[]}]}
+{"version":1,"command":"list","checks":[{"check":"go-test","manual":false,"after":["fmt"],"not_with":[],
+ "timeout":"10m","last":"pass"}]}
 ```
 
-JSON `outcome` values: `ok`, `fail`, `findings`, `cached`, `not_run`, `covered`, `discarded`. `action` values: `run`, `cached`, `manual`, `covered`. `config` values: `protected`, `commit`.
+`config` is `local` (the worktree's, or for `status` the commit's own config) or `protected`. Plan `action` values: `run`, `cached`, `manual`, `covered`; `reason` is `null` unless `run`.
 
 ## 8. CLI
 
-The commands are those of the table "Command interface" in `docs/plan/bootstrap.md`; their purposes are not copied here. `vouch` alone is `vouch run`. `vouch hook <name>` is an internal command that the installed hooks call. Global options and exit codes are those of the plan, with:
+The commands are those of the table "Command interface" in `docs/plan/bootstrap.md`; their purposes are not copied here. `vouch` alone is `vouch run`. `vouch hook <name>` is an internal command the installed hooks call; it ignores every `VOUCH_*` environment variable. Global options are those of the plan; `--jobs` overrides `[run] jobs`, `--fail-fast`/`--no-fail-fast` override `[run] fail_fast`.
 
-- Exit 0 pass, 1 fail or findings, 2 usage, config, precondition or untrusted record.
-- RF-CLI-1. `--dir <path>` is the last argument. It names any directory inside a git repository whose top directory holds `vouch.toml` (or the `--config` file); a worktree of that repository is acted on as such. Any other place, or `--dir` in another position (or twice): `vouch: --dir must be the last argument` / `vouch: <path>: no vouch.toml`, exit 2.
-- Options not valid for a command: exit 2 with usage. `--jobs` overrides `[run] jobs`; `--fail-fast`/`--no-fail-fast` override `[run] fail_fast`.
-- RN-NOSHELL-1. Paths in output are absolute where they name a file the agent may open.
+- Exit 0 ok, 1 failed or missing or findings or problems found, 2 usage, config, precondition, or runtime error (git missing, record write failure, untrusted record); per command in section 7.
+- RF-CLI-1. `--dir <path>` is the last argument. It names any directory inside a git repository whose top directory holds `vouch.toml`; a worktree of that repository is acted on as such. Any other place, or `--dir` in another position or twice: `vouch: --dir must be the last argument` or `vouch: <path>: no vouch.toml`, exit 2.
+- An option not valid for a command: exit 2 with usage.
 
 ## 9. Gate
 
-`vouch hooks install` writes `reference-transaction` and `pre-commit`, each `#!/bin/sh`, a marker line `# vouch-managed`, and `exec '<absolute vouch path>' hook <name> "$@"` with the path of the running binary pinned. The directory is `<git-common-dir>/hooks`, or `core.hooksPath` if set and outside every worktree of the repository (inside a worktree: exit 2, because a branch could change it). A hook file without the marker is not overwritten (exit 2). If the pinned binary is missing at run time, the hook refuses (exit 1). It prints that the first merge needs one full `vouch run`. It runs outside the sandbox; the hooks and the binary are never read from the branch.
+`vouch hooks install` writes `reference-transaction` and `pre-commit` (each `#!/bin/sh`, a marker line `# vouch-managed`, and `exec '<absolute vouch path>' hook <name> "$@"`, the path of the running binary pinned) and sets `git config vouch.branch` from `[gate] branch`. The directory is `<git-common-dir>/hooks`, or `core.hooksPath` if set and outside every worktree (inside a worktree: exit 2). A hook file without the marker is not overwritten (exit 2). A missing pinned binary makes the hook refuse. The command prints that the first merge needs one full `vouch run`.
+
+Hooks run as children of git, so inside the agent's sandbox. They only read the record and never write it; they ignore every `VOUCH_*` variable. The protected branch is `git config vouch.branch` (default `main`), never read from a tip.
 
 ### `reference-transaction`
 
-RF-GATE-1, RF-GATE-2. Acts in phase `prepared` on `refs/heads/<[gate] branch>` only; any other ref passes. The branch name is that of the protected branch's config at its current tip. For an update from `old` to `new`:
+RF-GATE-1, RF-GATE-2. Acts in phase `prepared` on `refs/heads/<protected>` only; any other ref passes. For an update from `old` to `new`:
 
-1. Deletion (`new` all zeros) is refused: `refused: <branch> is not deleted or renamed`. A rename onto the branch arrives as a deletion first. The one exception is `pack-refs` and `gc`: the deletion of the loose ref whose `old` is the value `packed-refs` holds.
+1. Deletion (`new` all zeros) is refused (`<branch> is not deleted or renamed`). A rename onto the branch arrives as a deletion first. The one exception is `pack-refs` and `gc`: the deletion of the loose ref whose `old` is the value `packed-refs` holds.
 2. `old` all zeros but the branch exists: `old` is the current value.
-3. `new` must descend from `old` (`merge-base --is-ancestor`), else `refused: <new> is not on top of <branch>`.
-4. No commit of `old..new` has more than one parent, else `refused: <commit> is a merge commit`.
-5. Every commit of `old..new` passes `status` under the protected branch's config (the config at `old`) and under the commit's own config (`git show <commit>:vouch.toml`), else `refused: <commit> has no pass for <names> (<config>)`. A creation (no `old`) judges the tip's own config only.
-6. Refusal prints to stderr `vouch: refused: <reason>` and exits 1; every decision is a `gate` event.
+3. `new` must descend from `old` (`merge-base --is-ancestor`).
+4. No commit of `old..new` has more than one parent.
+5. Every commit of `old..new` passes `status` against both configs: the protected config at `old` and the commit's own (section 2, "Both configs"). A creation (no `old`) is judged by the tip's config only.
+6. A refusal prints to stderr `vouch: refused: <reason>`, names the first commit without a pass and the remedy (`git reset --soft <branch>` and one commit, or run vouch on that commit), and exits 1. Every decision is a `gate` event (best effort).
+
+`direct_paths` is read from the protected tip's committed config and governs only `pre-commit`. With `--no-verify` a direct commit skips `pre-commit` but still needs every check passed here: the guarantee is that no check is bypassed; a path outside `direct_paths` can land directly if all checks passed.
 
 ### `pre-commit`
 
-Applies only when the current branch is the protected branch; otherwise it exits 0. If any staged path matches no `[gate] direct_paths` glob, it refuses: `vouch: refused: <path> may not be committed directly on <branch>`. Otherwise it runs the smart run with the index as source; the working-tree content of every file a check reads must equal the index, else `vouch: refused: <path> is changed but not staged`. A failing check refuses; passes are recorded.
+Applies only when the current branch is the protected branch. If a staged path matches no `direct_paths` glob it refuses. Otherwise it records nothing and refuses unless: (a) the tracked files matched by any check's `inputs` equal the index; (b) no untracked non-ignored file matches any check's `inputs`; (c) `status` of the index source passes. The message tells the agent to run `vouch run` (outside the sandbox it records; under (a) and (b) the worktree fingerprint equals the index fingerprint). Computed inputs for the index source run in the worktree.
 
 ### Record trust
 
-RF-REC-2. vouch writes the record and the event log only as the owner of a directory with mode `0700` and files `0600`, no symlinks in the path; any other state (wrong owner, group/other-writable, symlink) is `vouch: record <path> is not trustworthy: <why>`, exit 2, and the gate refuses. The repository documents this deny rule for the sandbox, which `vouch doctor` checks as far as it can: agents must be unable to write `<git-common-dir>/vouch/**` and `<git-common-dir>/hooks/**` (for Claude Code: `Edit` deny rules on these paths, no write access to them in the sandbox), and the only allowlisted way to change the record is running `vouch` outside the sandbox. vouch does not sign lines; the trust is the file system.
+RF-REC-2. vouch refuses (exit 2; the gate refuses) a record directory or a file in it that is not owned by the current user, is group- or world-writable, or is a symlink. Parent paths are not checked.
+
+Known v1 limits, stated plainly:
+
+- A check command from an editable `vouch.toml` runs outside the sandbox and could write the record; vouch does not defend against a malicious config.
+- `git -c core.hooksPath=...` bypasses the hooks.
+- In the main checkout the common dir is `.git` inside it; only the deny rule protects it there.
+
+Documented deny rule: the sandbox must allow no write to `<git-common-dir>/vouch/**`, `<git-common-dir>/hooks/**`, `<git-common-dir>/config` and `<git-common-dir>/worktrees/*/config.worktree` (for Claude Code: `Edit` deny rules and sandbox write denies on these paths); the only way to change the record is running `vouch` outside the sandbox. `vouch doctor` checks `core.hooksPath`, the hooks, and the permissions of the record directory.
 
 ## 10. Acceptance checks
 
@@ -306,27 +325,31 @@ Each is a test in a throwaway git repository with stub checks.
 - AC-5 (M1): after a revert to earlier content, its checks are `cached`.
 - AC-6 (M2): two worktrees run at once; all record and event lines parse and all results are present.
 - AC-7 (M1): with `jobs = 8`, `not_with` and `after` are respected (observed by start/end timestamps); an `after` cycle fails the config load with exit 2.
-- AC-8 (M1): a failing check prints at most 60 excerpt lines of at most 200 characters, under 12 KB in total, and its log path (RF-OUT-1).
+- AC-8 (M1): a failing check prints at most 60 excerpt lines of at most 200 characters, the whole stdout stays under 12 KB, and its log path is shown (RF-OUT-1).
 - AC-9 (M2): a non-fast-forward `git merge`, a `--no-verify` commit or update, `git branch -D <branch>`, and `git update-ref` to an unpassed commit are refused (RF-GATE-1, RF-GATE-2).
-- AC-10 (M2): the sandbox deny rule is documented (section 9), and `vouch` refuses a record or directory with the wrong owner, mode or a symlink (RF-REC-2).
+- AC-10 (M2): (a) the deny rule of section 9 is documented; (b) a test: vouch refuses a record directory or file that is a symlink, group- or world-writable, or not owned by the user (exit 2, the gate refuses) (RF-REC-2).
 
 ## Decided in this spec
 
-- The config file is `vouch.toml` at the top directory; the protected branch and `direct_paths` live in `[gate]`; `keep_runs` default 10.
-- The check command key is `run`; `inputs` is evaluated in order, last match wins.
-- A failed, discarded or "not run" predecessor makes an `after` dependent "not run"; `findings` does not.
-- `fail_fast` kills running checks and does not record them.
-- `manual`, `weight` and `retries` are left out of the fingerprint's definition part.
-- Fingerprint is SHA-256 over tagged fields; file entries are `(path, mode, blob)`; a deleted file is simply absent.
-- The record keeps `pass`, `findings` and `fail` lines; only the first two count as a pass; a later `fail` never removes a pass.
-- The record directory moves only through the user env `VOUCH_RECORD_DIR`, never through `vouch.toml`.
-- Logs live under the git common dir, `logs/<worktree-id>/<run-id>/`, so `vouch log` can read them outside the sandbox; the plan's temp root is not used for logs.
-- A covered check counts as passed when its coverer has a pass at the same commit.
-- Computed inputs for a ref other than the checkout run in a temporary `git archive` export.
-- `plan` reasons come from an untrusted per-check hint file, which never decides a pass.
-- Creation of the protected branch is judged by the commit's own config only.
-- `pre-commit` refuses when a file checks read differs between the working tree and the index.
-- `hooks install` refuses a `core.hooksPath` inside a worktree and never overwrites a hook without the `# vouch-managed` marker.
-- `timeout` default is 30 minutes; kill is SIGTERM, SIGKILL after 5 s.
-- Record trust is file-system trust (owner, mode, no symlink); lines are not signed.
-- Exit 1 for a `discarded` result; Ctrl-C exits 1 and records nothing for killed checks.
+- Config is `vouch.toml` at the top directory; `[gate]` holds `branch` and `direct_paths`; the protected branch name is read from `git config vouch.branch`, never from a tip.
+- The check command key is `run`; `inputs` are evaluated in order, last match wins; `{file}` is shell-quoted.
+- Fingerprint: SHA-256 over tagged fields; `def` has only `run`, `inputs`, `computed`, `findings_exit`; the config file is not an input; the worktree source hashes every matched file's content; a deleted file is absent; gitlinks use mode 160000.
+- Both configs are judged as a union of entries; equal definitions collapse; a different protected definition is `<name>@<branch>`; a side without `vouch.toml` is judged by the other, neither: refuse.
+- `--config` is for `run` and `plan` only, inside the repo; the gate never uses it.
+- One outcome vocabulary: `pass`, `flaky`, `findings`, `fail`, `timeout`, `discarded`, `not_run`, `killed`, `covered`, `cached`, `missing`.
+- The record has no environment override; `git config vouch.recordDir` in the common config can move it; hooks ignore `VOUCH_*`.
+- Hooks only read the record; gate events are best effort; `pre-commit` records nothing and requires worktree == index.
+- `covers` records `covered` for the covered check under its own fingerprint; coverage is asserted by the user.
+- A `fail` never removes a pass; `prune` drops record lines older than `keep_days` (90) under an exclusive lock; appenders hold a shared lock.
+- Event and record lines are one `write` of at most 4096 bytes; oversized event fields are truncated (`truncated`); a short write is exit 2.
+- Trust check: record dir and files owned by the user, not group/world-writable, not symlinks; parents not checked. A malicious config is out of scope in v1.
+- Run logs live under the record directory; only folders with a `done` marker are pruned.
+- Output budget: the whole stdout under 12 KB, shared by excerpts in check order; `... more: vouch log <check>` when used up.
+- `--json` on every command, versioned `version: 1`; errors use an `error` object.
+- A failed, timed-out, discarded, killed or not-run predecessor makes an `after` dependent `not_run`; `findings` does not. A check that cannot start does not block later ready checks.
+- `require` runs for every check that will run, before any start; failure exits 2.
+- `fail_fast` kills running checks (`killed`, not recorded). Defaults: `timeout` 30m (SIGTERM, SIGKILL after 5 s), `keep_runs` 10, `keep_days` 90.
+- `hooks install` refuses a `core.hooksPath` inside a worktree and a hook without the `# vouch-managed` marker.
+- Temp files go under `$TMPDIR` (fallback `/tmp`).
+- A `discarded` result and a run with `findings` exit 1; Ctrl-C exits 1.
+- RN-FAST-1 stays 0.2 s, measured without `computed` and `[versions]`.
