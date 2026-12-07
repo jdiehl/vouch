@@ -3,6 +3,7 @@ name: reviewer
 model: opus
 description: Reviews one branch of vouch before the merge and reports findings as text. Changes nothing. The brief names the branch or worktree path, the increment's entry and the specs it touches; it holds neither the builder's report (except its note on non-functional requirements) nor the orchestrator's opinion. Always Opus.
 tools: Read, Grep, Glob, Bash, Write
+autoCompactWindow: 200000
 omitClaudeMd: true
 hooks:
   PreToolUse:

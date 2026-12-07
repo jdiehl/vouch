@@ -3,6 +3,7 @@ name: docs-reviewer
 model: opus
 description: Reviews a doc and reports findings as text - either a rewrite against its text before (what was lost or changed), or a new spec against the requirements and brief it must meet. Changes nothing. The brief names the files; it holds neither the writer's report nor the orchestrator's opinion. Always Opus.
 tools: Read, Grep, Glob, Bash, Write
+autoCompactWindow: 200000
 omitClaudeMd: true
 hooks:
   PreToolUse:
