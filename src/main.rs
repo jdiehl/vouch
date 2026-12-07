@@ -1,25 +1,71 @@
 mod cli;
+// Most of the config API is used by later commands.
+#[allow(dead_code)]
+mod config;
 mod repo;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
-use cli::{Cli, Command};
+use cli::{Cli, Command, ConfigCommand};
 use std::ffi::OsString;
 use std::process::ExitCode;
 
 const EXIT_USAGE: u8 = 2;
 
+/// Print `vouch: <msg>` on stderr, the generic error object on stdout when
+/// `json`, and exit 2.
+fn usage_error(json: bool, command: &str, msg: &str) -> ExitCode {
+    eprintln!("vouch: {msg}");
+    if json {
+        let obj = serde_json::json!({
+            "version": 1,
+            "command": command,
+            "error": {"exit": EXIT_USAGE, "message": msg},
+        });
+        println!("{obj}");
+    }
+    ExitCode::from(EXIT_USAGE)
+}
+
+/// `--json` anywhere before a bare `--`.
+fn wants_json(args: &[OsString]) -> bool {
+    args.iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--json")
+}
+
+/// The first argument that names a subcommand, else `"vouch"`.
+fn guess_command(args: &[OsString]) -> String {
+    let cmd = Cli::command();
+    for a in args.iter().skip(1).take_while(|a| *a != "--") {
+        if let Some(s) = a.to_str() {
+            if cmd.get_subcommands().any(|c| c.get_name() == s) {
+                return s.to_string();
+            }
+        }
+    }
+    "vouch".to_string()
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
+    let want_json = wants_json(&args);
+    let guess = guess_command(&args);
     if let Err(msg) = repo::check_dir_last(&args) {
-        eprintln!("vouch: {msg}");
-        return ExitCode::from(EXIT_USAGE);
+        return usage_error(want_json, &guess, &msg);
     }
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(e) => {
             // Help/version go to stdout (exit 0), usage errors to stderr (exit 2).
             let code = e.exit_code();
+            if code != 0 && want_json {
+                let text = e.to_string();
+                let first = text.lines().next().unwrap_or("");
+                let msg = first.strip_prefix("error: ").unwrap_or(first);
+                return usage_error(true, &guess, msg);
+            }
             let _ = e.print();
             return ExitCode::from(code as u8);
         }
@@ -27,6 +73,13 @@ fn main() -> ExitCode {
     let command = match cli.command {
         Some(c) => {
             if !cli.run.is_empty() {
+                if cli.json {
+                    return usage_error(
+                        true,
+                        c.name(),
+                        "--only, --all and --files cannot be combined with a subcommand",
+                    );
+                }
                 let _ = Cli::command()
                     .error(
                         ErrorKind::ArgumentConflict,
@@ -39,28 +92,70 @@ fn main() -> ExitCode {
         }
         None => Command::Run(cli.run),
     };
+    let name = command.name();
+    let fail = |msg: &str| usage_error(cli.json, name, msg);
     let repo = match repo::resolve(
         cli.dir.as_deref(),
         cli.config.as_deref(),
         command.needs_config(),
     ) {
         Ok(r) => r,
-        Err(msg) => {
-            eprintln!("vouch: {msg}");
-            return ExitCode::from(EXIT_USAGE);
-        }
+        Err(msg) => return fail(&msg),
     };
     match command {
         Command::Run(_) => {
+            if let Err(msg) = config::load_for(&repo) {
+                return fail(&msg);
+            }
             if !cli.quiet {
                 println!("vouch: no checks configured");
             }
-            let _ = repo.root;
             ExitCode::SUCCESS
         }
-        other => {
-            eprintln!("vouch: {}: not implemented yet", other.name());
-            ExitCode::from(EXIT_USAGE)
+        Command::Config {
+            action: ConfigCommand::Check,
+        } => {
+            let cfg = match config::load_for(&repo) {
+                Ok(c) => c,
+                Err(msg) => {
+                    // Problems found in the config: exit 1, not a usage error.
+                    eprintln!("vouch: {msg}");
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "version": 1,
+                                "command": name,
+                                "ok": false,
+                                "message": msg,
+                            })
+                        );
+                    }
+                    return ExitCode::from(1);
+                }
+            };
+            match config::list_files(&repo.root) {
+                Ok(files) => {
+                    for w in cfg.input_warnings(&files) {
+                        eprintln!("{w}");
+                    }
+                }
+                Err(msg) => return fail(&msg),
+            }
+            let message = format!("config ok ({} checks)", cfg.check.len());
+            if cli.json {
+                let obj = serde_json::json!({
+                    "version": 1,
+                    "command": name,
+                    "ok": true,
+                    "message": message,
+                });
+                println!("{obj}");
+            } else {
+                println!("vouch: {message}");
+            }
+            ExitCode::SUCCESS
         }
+        other => fail(&format!("{}: not implemented yet", other.name())),
     }
 }

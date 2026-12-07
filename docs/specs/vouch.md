@@ -21,7 +21,7 @@ Defined here once; the sections give the exact format and cite the ID.
 
 ## 1. `vouch.toml`
 
-One file at the top directory of a worktree, TOML only. `--config <file>` (for `run` and `plan` only; a path inside the repository) replaces it; the gate never uses it. For a commit other than the checkout, the config is read with `git show <commit>:vouch.toml`. Problems (exit 2, message `vouch: vouch.toml: <problem>`): unknown keys, wrong types, unknown names in `after`/`not_with`/`covers`, a cycle in `after` or `covers`, a duplicate name, `jobs = 0`, `keep_runs < 1`, an invalid glob, regex or duration. A glob matching no file is a warning only: `vouch: warning: check <name>: input <glob> matches no file`.
+One file at the top directory of a worktree, TOML only. `--config <file>` (for `run` and `plan` only; a path inside the repository) replaces it; the gate never uses it. For a commit other than the checkout, the config is read with `git show <commit>:vouch.toml`. Problems (exit 2; `vouch config check` exits 1, message `vouch: vouch.toml: <problem>`): unknown keys, wrong types, unknown names in `after`/`not_with`/`covers`, a cycle in `after` or `covers`, a duplicate name, `jobs = 0`, `keep_runs < 1`, an invalid glob (including a `**` that is not a whole path segment), regex or duration, `on_file` without a positive `inputs` glob, an empty command string, an empty `[gate] branch`, `findings_exit` outside 1 to 255, `not_with` naming the check itself, an `[env]` value other than `true`, a repository path that is not valid UTF-8 (always exit 2). A glob matching no file is a warning only: `vouch: warning: check <name>: input <glob> matches no file`.
 
 Top-level keys (all optional):
 

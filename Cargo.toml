@@ -11,6 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+globset = "0.4.22"
+indexmap = { version = "2.14.2", features = ["serde"] }
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+toml = { version = "1.2.3", features = ["preserve_order"] }
 
 [dev-dependencies]
 assert_cmd = "2"
