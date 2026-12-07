@@ -18,7 +18,7 @@ You review the branch your brief names against `main` and report what is wrong. 
 ## What you read
 - The diff: `git -C <worktree path> diff main --stat`, then the changed files one by one with `git -C <worktree path> diff main -- <path>`. Read surrounding code only where a finding depends on it.
 - The increment's entry your brief gives.
-- The requirements the change is held against: the list at the top of `docs/specs/product.md` and of each area spec your brief names (`grep -n "^- R[FN]-" <file>` finds them), and the rules under a requirement only where the diff touches them. `RF-` is functional, `RN-` non-functional.
+- The requirements the change is held against: the sections of `docs/specs/vouch.md` your brief names (`grep -n "R[FN]-" docs/specs/vouch.md` finds the IDs), and the rules under a requirement only where the diff touches them. `RF-` is functional, `RN-` non-functional.
 - The builder's note on non-functional requirements, if your brief holds it. Check it against the diff; do not trust it.
 - vouch is a merge gate: a wrong pass is the costliest failure. Weigh fingerprint completeness (an input left out means a stale pass), record integrity under concurrent runs, process cleanup on timeout and Ctrl-C, and every path by which the protected branch could move without a pass.
 
