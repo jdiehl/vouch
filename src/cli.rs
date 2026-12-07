@@ -25,6 +25,9 @@ pub struct Cli {
     /// Any directory of the repository; must be the last argument.
     #[arg(long, global = true, value_name = "PATH")]
     pub dir: Option<PathBuf>,
+    /// Run options, usable without the `run` subcommand.
+    #[command(flatten)]
+    pub run: RunArgs,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -98,6 +101,12 @@ pub struct RunArgs {
     pub files: Vec<PathBuf>,
 }
 
+impl RunArgs {
+    pub fn is_empty(&self) -> bool {
+        self.only.is_empty() && !self.all && self.files.is_empty()
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct PlanArgs {
     /// Plan what the branch's changes select.
@@ -122,6 +131,11 @@ pub enum HooksCommand {
 }
 
 impl Command {
+    /// `init` and `doctor` work without a vouch.toml.
+    pub fn needs_config(&self) -> bool {
+        !matches!(self, Command::Init | Command::Doctor)
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             Command::Run(_) => "run",
