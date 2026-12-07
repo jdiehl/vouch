@@ -6,6 +6,8 @@ mod config;
 mod fingerprint;
 #[allow(dead_code)]
 mod process;
+#[allow(dead_code)]
+mod record;
 mod repo;
 // Used by the run command once the executor exists.
 #[allow(dead_code)]

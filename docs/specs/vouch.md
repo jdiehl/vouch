@@ -140,7 +140,7 @@ A file deleted in the worktree, or absent from the index or commit, is not in th
 
 ## 3. Record
 
-RF-REC-1, RN-EVT-1. Directory: `<git-common-dir>/vouch/` (in the main checkout the common dir is `.git` inside it), or the value of `vouch.recordDir`. vouch reads `vouch.branch` and `vouch.recordDir` only with `git config --file <git-common-dir>/config`, and every git call vouch makes clears `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_REPLACE_REF_BASE`, `GIT_DIR` and the like, and sets `GIT_NO_REPLACE_OBJECTS=1`. No environment variable and no `vouch.toml` key changes the directory. `hooks install` creates it with mode `0700`; any later command verifies it (section 9). The record is `record.jsonl` (mode `0600`) in it.
+RF-REC-1, RN-EVT-1. Directory: `<git-common-dir>/vouch/` (in the main checkout the common dir is `.git` inside it), or the value of `vouch.recordDir`. vouch reads `vouch.branch` and `vouch.recordDir` only with `git config --file <git-common-dir>/config`, and every git call vouch makes clears `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_REPLACE_REF_BASE`, `GIT_DIR` and the like, and sets `GIT_NO_REPLACE_OBJECTS=1`. No environment variable and no `vouch.toml` key changes the directory. A relative `vouch.recordDir` is resolved against the common dir; `~` is not expanded. Hooks resolve the common dir from the `GIT_DIR` git passes them (`git --git-dir=<GIT_DIR> rev-parse --git-common-dir`), not from the current directory, so a repointed worktree `.git` file cannot show them a different record than the one git writes refs through. `hooks install` creates it with mode `0700`; any later command verifies it (section 9). The record is `record.jsonl` (mode `0600`) in it.
 
 One JSON object per line, one `write` call on an `O_APPEND` file, at most 4096 bytes (a record line has fixed-size fields, so it is under 512 bytes):
 
@@ -345,7 +345,7 @@ Each is a test in a throwaway git repository with stub checks.
 - Protected and local entries collapse only on equal full fingerprints and equal `manual`; each entry keeps its own config's keys, a collapsed one takes the local keys with the smaller `timeout` and both `require`.
 - `vouch.branch` and `vouch.recordDir` are read only from the common git config, with git's config environment variables cleared; the deny rule covers the common config files, and agents give up writing git config.
 - Appends take an exclusive `flock` on `<dir>/lock` and repair a missing final newline; `events --json` is JSON Lines.
-- A `fail` never removes a pass; `prune` drops record lines older than `keep_days` (90) under an exclusive lock; appenders hold a shared lock.
+- A `fail` never removes a pass; `prune` drops record lines older than `keep_days` (90) under an exclusive lock; appenders hold an exclusive lock too (section 3).
 - Event and record lines are one `write` of at most 4096 bytes; oversized event fields are truncated (`truncated`); a short write is exit 2.
 - Trust check: record dir and files owned by the user, not group/world-writable, not symlinks; parents not checked. A malicious config is out of scope in v1.
 - Run logs live under the record directory; only folders with a `done` marker are pruned.
