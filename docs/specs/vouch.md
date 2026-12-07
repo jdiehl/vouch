@@ -124,7 +124,7 @@ RF-FP-1, RF-FP-2. A fingerprint is a SHA-256, 64 lowercase hex characters, of th
 5. `env`: sorted `NAME=value` (or `NAME unset`) of `[env]`.
 6. `versions`: sorted `name=output` of `[versions]` commands, trailing whitespace trimmed; a failing command contributes `name=exit <code>`.
 
-`mode` is `100644`, `100755`, `120000` or `160000` (a gitlink; its content is the commit id). `blob` is the git object id of the content, in the repository's object format. Files ignored by git never match, also not as computed paths.
+`mode` is `100644`, `100755`, `120000` or `160000` (a gitlink; its content is the commit id). `blob` is the git object id of the content, in the repository's object format. Untracked files ignored by git never match, also not as computed paths; tracked files always match.
 
 Sources of the blob ids:
 
@@ -136,11 +136,11 @@ A file deleted in the worktree, or absent from the index or commit, is not in th
 
 ### Both configs
 
-`run`, `plan` and `status` evaluate the union of the checks of the worktree's config and of the protected tip's config (`git show <branch>:vouch.toml`, branch from `git config vouch.branch`, default `main`), against the same content. A protected check whose `def` equals the local check of the same name is the same entry (one fingerprint). One with a different `def`, or one the local config lacks, is its own entry shown as `<name>@<branch>`, run with the protected definition (and its `after`, `not_with`, `weight` and the other keys) against the current content. `--only` and `--files` apply to both. A side without `vouch.toml` is judged by the other config only; neither has one: `status` and the gate refuse (exit 2 for `status`, refusal for the gate).
+`run`, `plan` and `status` evaluate the union of the checks of the worktree's config and of the protected tip's config (`git show <branch>:vouch.toml`, branch from `vouch.branch`, default `main`; section 3), against the same content. Each side computes its fingerprints with its own config's `[global]`, `[env]` and `[versions]`. A protected check collapses into the local check of the same name only if their full fingerprints are equal and `manual` agrees (a protected entry's `manual` comes from the protected config). Otherwise, or if the local config lacks the name, it is its own entry shown as `<name>@<branch>`, run with the protected definition against the current content. Each entry keeps its own config's keys (`after`, `not_with`, `timeout`, `require`, `retries`, `exclusive`, `weight`); names in a protected entry's `after`/`not_with` refer to protected entries (which may be collapsed with local ones). A collapsed entry takes these keys from the local config, except that `timeout` is the smaller and `require` runs both. `--only` and `--files` apply to both. A side without `vouch.toml` is judged by the other config only; neither has one: `status` and the gate refuse (exit 2 for `status`, refusal for the gate).
 
 ## 3. Record
 
-RF-REC-1, RN-EVT-1. Directory: `<git-common-dir>/vouch/` (in the main checkout the common dir is `.git` inside it), or the value of `git config vouch.recordDir` read from the common `config`. No environment variable and no `vouch.toml` key changes it. vouch creates the directory with mode `0700` (if it exists, it verifies it, section 9). The record is `record.jsonl` (mode `0600`) in it.
+RF-REC-1, RN-EVT-1. Directory: `<git-common-dir>/vouch/` (in the main checkout the common dir is `.git` inside it), or the value of `vouch.recordDir`. vouch reads `vouch.branch` and `vouch.recordDir` only with `git config --file <git-common-dir>/config`, and every git call vouch makes clears `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM`, `GIT_DIR` and the like. No environment variable and no `vouch.toml` key changes the directory. `hooks install` creates it with mode `0700`; any later command verifies it (section 9). The record is `record.jsonl` (mode `0600`) in it.
 
 One JSON object per line, one `write` call on an `O_APPEND` file, at most 4096 bytes (a record line has fixed-size fields, so it is under 512 bytes):
 
@@ -148,9 +148,9 @@ One JSON object per line, one `write` call on an `O_APPEND` file, at most 4096 b
 {"v":1,"ts":"2026-12-08T10:15:00.123Z","check":"go-test","fp":"<64 hex>","outcome":"pass","attempts":1,"secs":12.4,"run":"r-20261208T101500-a1b2c3","wt":"<worktree id>"}
 ```
 
-Outcomes recorded: `pass`, `flaky`, `findings`, `covered`, `fail`, `timeout`. A check has a pass for a fingerprint if a line has that `check` (its name without `@branch`), that `fp`, and outcome `pass`, `flaky`, `findings` or `covered`. A later `fail` does not remove it. A short write or a write error fails the command with exit 2. Readers ignore a line that does not parse, has an unknown `v`, or is the last line without a newline; `vouch doctor` counts them.
+Outcomes recorded: `pass`, `flaky`, `findings`, `covered`, `fail`, `timeout`. A check has a pass for a fingerprint if a line has that `check` (its name without `@branch`), that `fp`, and outcome `pass`, `flaky`, `findings` or `covered`. A `covered` line also carries `by`, the fingerprint of the covering entry; a judge accepts it for entry E only if E's own config has a check that covers E's name and that covering entry's current fingerprint equals `by` and has a pass. A later `fail` does not remove a pass. A short write or a write error fails the command with exit 2. Readers ignore a line that does not parse, has an unknown `v`, or is the last line without a newline; `vouch doctor` counts them.
 
-Locking: appenders hold a shared `flock` on `<dir>/lock` during the append; `prune` rewrites `record.jsonl` (temp file in the same directory, rename) holding an exclusive `flock`, and drops lines older than `[run] keep_days`.
+Locking: an append (record or events) takes an exclusive `flock` on `<dir>/lock`, opens the file, writes a `\n` first if the file does not end with one, writes the line, closes, unlocks. `prune` holds the same lock while it rewrites `record.jsonl` (temp file in the same directory, rename) and drops lines older than `[run] keep_days`.
 
 `--only` and `--all` results are recorded. A result is recorded only when it was not discarded (section 5).
 
@@ -168,7 +168,7 @@ Event log: `<dir>/events.jsonl`, append-only, same write rule as the record (RN-
 | `run_end` | `run`, `verdict` (`pass`, `fail`), `exit`, `secs` |
 | `gate` | `hook`, `ref`, `old`, `new`, `decision` (`allowed`, `refused`), `reason` (empty when allowed); for `pre-commit`: `ref` is the protected branch, `old` is HEAD, `new` is null |
 
-Gate events are written best effort: when the event log is not writable (a hook runs in the agent's sandbox), the decision goes to stderr only and stays the same. `vouch events [--since <time>] [--json]` prints events: human form `<ts> <kind> <key=value ...>`; `--json` prints the lines unchanged. `--since` takes an RFC 3339 time or a duration (`2h`, `3d`).
+Gate events are written best effort: when the event log is not writable (a hook runs in the agent's sandbox), the decision goes to stderr only and stays the same. `vouch events [--since <time>] [--json]` prints events: human form `<ts> <kind> <key=value ...>`; `--json` prints JSON Lines (one event object per line, the lines unchanged), the one exception to "one object" in section 7. `--since` takes an RFC 3339 time or a duration (`2h`, `3d`).
 
 ## 5. Execution
 
@@ -249,6 +249,7 @@ One line per entry (check, config) that is `missing`; identical definitions coll
 - `which <path>...`: per path and check one line `<path>: run <name> (<glob>)` or `<path>: file <name> (<glob>)`; none: `<path>: no check`. `<glob>` is the last matching positive glob. Exit 0.
 - `file <path>...`: per path and check with `on_file` whose `inputs` match, `pass <name> <path> <secs>s` or `fail <name> <path> <secs>s` plus the excerpt (no `log:` line, output is not kept), then `vouch file: pass` or `vouch file: fail`. No match: `vouch file: no check for <path>`, pass. Never cached, never recorded. Exit 0/1.
 - `list`: one line `<name> <manual|-> <last outcome for the current fingerprint or -> after=<names> not_with=<names> timeout=<d>`. Exit 0.
+- `explain`, `log`, `last`, `init`: free-text output within the 12 KB budget; `--json` uses the generic shape.
 - Exit codes of the others: 0 ok; 1 problems found (`config check` with errors, `doctor` with problems); 2 usage or runtime error. Gate hooks fail closed on any error.
 
 ### `--json`
@@ -281,9 +282,9 @@ The commands are those of the table "Command interface" in `docs/plan/bootstrap.
 
 ## 9. Gate
 
-`vouch hooks install` writes `reference-transaction` and `pre-commit` (each `#!/bin/sh`, a marker line `# vouch-managed`, and `exec '<absolute vouch path>' hook <name> "$@"`, the path of the running binary pinned) and sets `git config vouch.branch` from `[gate] branch`. The directory is `<git-common-dir>/hooks`, or `core.hooksPath` if set and outside every worktree (inside a worktree: exit 2). A hook file without the marker is not overwritten (exit 2). A missing pinned binary makes the hook refuse. The command prints that the first merge needs one full `vouch run`.
+`vouch hooks install` writes `reference-transaction` and `pre-commit` (each `#!/bin/sh`, a marker line `# vouch-managed`, and `exec '<absolute vouch path>' hook <name> "$@"`, the path of the running binary pinned) and sets `vouch.branch` in the common git config from `[gate] branch`; it creates the record directory (mode `0700`). `vouch doctor` reports when `vouch.branch` differs from `[gate] branch` of the protected tip's config; rerunning `hooks install` updates it. The directory is `<git-common-dir>/hooks`, or `core.hooksPath` if set and outside every worktree (inside a worktree: exit 2). A hook file without the marker is not overwritten (exit 2). A missing pinned binary makes the hook refuse. The command prints that the first merge needs one full `vouch run`.
 
-Hooks run as children of git, so inside the agent's sandbox. They only read the record and never write it; they ignore every `VOUCH_*` variable. The protected branch is `git config vouch.branch` (default `main`), never read from a tip.
+Hooks run as children of git, so inside the agent's sandbox. They only read the record and never write it; they ignore every `VOUCH_*` variable. The protected branch is `vouch.branch` (default `main`), read as in section 3, never from a tip.
 
 ### `reference-transaction`
 
@@ -309,10 +310,10 @@ RF-REC-2. vouch refuses (exit 2; the gate refuses) a record directory or a file 
 Known v1 limits, stated plainly:
 
 - A check command from an editable `vouch.toml` runs outside the sandbox and could write the record; vouch does not defend against a malicious config.
-- `git -c core.hooksPath=...` bypasses the hooks.
+- `git -c core.hooksPath=...` and its environment forms (`GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`) bypass the hooks.
 - In the main checkout the common dir is `.git` inside it; only the deny rule protects it there.
 
-Documented deny rule: the sandbox must allow no write to `<git-common-dir>/vouch/**`, `<git-common-dir>/hooks/**`, `<git-common-dir>/config` and `<git-common-dir>/worktrees/*/config.worktree` (for Claude Code: `Edit` deny rules and sandbox write denies on these paths); the only way to change the record is running `vouch` outside the sandbox. `vouch doctor` checks `core.hooksPath`, the hooks, and the permissions of the record directory.
+Documented deny rule: the sandbox must allow no write to the directories `<git-common-dir>/vouch` and `<git-common-dir>/hooks` themselves and their contents, `<git-common-dir>/config`, `<git-common-dir>/config.worktree` and `<git-common-dir>/worktrees/*/config.worktree` (for Claude Code: `Edit` deny rules and sandbox write denies on these paths). Accepted cost: agents cannot write the common git config (no `git push -u`, `git branch -u`, automatic upstream); the orchestrator or a human does that. The only way to change the record is running `vouch` outside the sandbox. `vouch doctor` checks `core.hooksPath`, the hooks, and the permissions of the record directory.
 
 ## 10. Acceptance checks
 
@@ -339,7 +340,10 @@ Each is a test in a throwaway git repository with stub checks.
 - One outcome vocabulary: `pass`, `flaky`, `findings`, `fail`, `timeout`, `discarded`, `not_run`, `killed`, `covered`, `cached`, `missing`.
 - The record has no environment override; `git config vouch.recordDir` in the common config can move it; hooks ignore `VOUCH_*`.
 - Hooks only read the record; gate events are best effort; `pre-commit` records nothing and requires worktree == index.
-- `covers` records `covered` for the covered check under its own fingerprint; coverage is asserted by the user.
+- `covers` records `covered` (with `by`, the coverer's fingerprint) for the covered check under its own fingerprint; coverage is asserted by the user, and a judge verifies `by`.
+- Protected and local entries collapse only on equal full fingerprints and equal `manual`; each entry keeps its own config's keys, a collapsed one takes the local keys with the smaller `timeout` and both `require`.
+- `vouch.branch` and `vouch.recordDir` are read only from the common git config, with git's config environment variables cleared; the deny rule covers the common config files, and agents give up writing git config.
+- Appends take an exclusive `flock` on `<dir>/lock` and repair a missing final newline; `events --json` is JSON Lines.
 - A `fail` never removes a pass; `prune` drops record lines older than `keep_days` (90) under an exclusive lock; appenders hold a shared lock.
 - Event and record lines are one `write` of at most 4096 bytes; oversized event fields are truncated (`truncated`); a short write is exit 2.
 - Trust check: record dir and files owned by the user, not group/world-writable, not symlinks; parents not checked. A malicious config is out of scope in v1.
