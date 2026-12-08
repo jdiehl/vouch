@@ -363,6 +363,67 @@ pub fn now_ts() -> String {
     )
 }
 
+impl Record {
+    /// Like [`Record::append_line`], but polls for the lock for at most
+    /// `wait`. `Ok(false)`: the lock stayed held and nothing was written.
+    pub fn try_append_line(
+        &self,
+        file: &str,
+        line: &[u8],
+        wait: std::time::Duration,
+    ) -> Result<bool, String> {
+        if line.last() != Some(&b'\n') {
+            return Err("a record line must end in a newline".to_string());
+        }
+        self.ensure_dir()?;
+        let path = self.dir.join(file);
+        let err = |what: &str, e: std::io::Error| format!("{what} {}: {e}", path.display());
+        let lock = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.dir.join(LOCK_FILE))
+            .map_err(|e| err("cannot open lock for", e))?;
+        let start = std::time::Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if start.elapsed() >= wait {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(err("cannot lock", e)),
+            }
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| err("cannot open", e))?;
+        let mut buf = Vec::with_capacity(line.len() + 1);
+        if ends_without_newline(&f).map_err(|e| err("cannot read", e))? {
+            buf.push(b'\n');
+        }
+        buf.extend_from_slice(line);
+        if buf.len() > MAX_LINE {
+            return Err(format!("a line of {} bytes is too long", buf.len()));
+        }
+        let n = f.write(&buf).map_err(|e| err("cannot write", e))?;
+        if n != buf.len() {
+            return Err(format!("short write to {}", path.display()));
+        }
+        drop(f);
+        lock.unlock().map_err(|e| err("cannot unlock", e))?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -81,7 +81,8 @@ pub enum Command {
     Doctor,
     /// Read the event log.
     Events {
-        #[arg(long)]
+        /// Only events since this RFC 3339 time or duration (2h, 3d, 30m).
+        #[arg(long, value_name = "TIME")]
         since: Option<String>,
     },
     /// Drop old logs and records.

@@ -3,6 +3,8 @@ mod cli;
 #[allow(dead_code)]
 mod config;
 #[allow(dead_code)]
+mod events;
+#[allow(dead_code)]
 mod fingerprint;
 #[allow(dead_code)]
 mod process;
@@ -164,6 +166,17 @@ fn main() -> ExitCode {
                 println!("vouch: {message}");
             }
             ExitCode::SUCCESS
+        }
+        Command::Events { since } => {
+            let text = record::Record::open(&repo.root)
+                .and_then(|rec| events::render(&rec, since.as_deref(), cli.json));
+            match text {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(msg) => fail(&msg),
+            }
         }
         other => fail(&format!("{}: not implemented yet", other.name())),
     }
