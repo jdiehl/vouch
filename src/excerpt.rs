@@ -73,6 +73,11 @@ fn clean(line: &str) -> String {
                         }
                     }
                 }
+                // Charset selection: ESC ( B, ESC ) 0 and the like.
+                Some('(' | ')' | '*' | '+') => {
+                    chars.next();
+                    chars.next();
+                }
                 _ => {
                     chars.next();
                 }
@@ -402,6 +407,7 @@ mod tests {
             "red \u{fffd}x\ty"
         );
         assert_eq!(one_line("a\nb\u{1b}[2K", 10), "a\u{fffd}b");
+        assert_eq!(clean("\u{1b}(Bx\u{1b})0y"), "xy");
         let ctl = format!("error {}", "\u{1}".repeat(190));
         let s = Scan::of_text(&format!("{ctl}\n"), &m());
         let line = &s.failure(60)[0];

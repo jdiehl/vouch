@@ -5,9 +5,11 @@ mod config;
 #[allow(dead_code)]
 mod events;
 mod excerpt;
+mod file;
 #[allow(dead_code)]
 mod fingerprint;
 mod hint;
+mod init;
 #[allow(dead_code)]
 mod process;
 #[allow(dead_code)]
@@ -195,6 +197,16 @@ fn main() -> ExitCode {
             }
         }
         Command::Status { git_ref } => match status::status(&repo, git_ref.as_deref(), cli.json) {
+            Ok(code) => code,
+            Err(msg) => fail(&msg),
+        },
+        Command::File { paths } => {
+            match file::file(&repo, cli.dir.as_deref(), &paths, cli.quiet, cli.json) {
+                Ok(code) => code,
+                Err(msg) => fail(&msg),
+            }
+        }
+        Command::Init => match init::init(&repo, cli.json) {
             Ok(code) => code,
             Err(msg) => fail(&msg),
         },

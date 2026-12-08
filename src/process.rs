@@ -38,7 +38,18 @@ pub fn run_sh(
     timeout: Duration,
     merge_stderr: bool,
 ) -> Result<Output, String> {
-    run_sh_in(&LIVE, script, cwd, timeout, merge_stderr)
+    run_sh_in(&LIVE, script, cwd, timeout, merge_stderr, None)
+}
+
+/// Like [`run_sh`] with stderr merged, but keeps at most about `cap` bytes of
+/// output: the first and the last half, with a gap between them.
+pub fn run_sh_capped(
+    script: &str,
+    cwd: &Path,
+    timeout: Duration,
+    cap: usize,
+) -> Result<Output, String> {
+    run_sh_in(&LIVE, script, cwd, timeout, true, Some(cap))
 }
 
 /// The process groups of the commands that are running now.
@@ -95,6 +106,7 @@ fn run_sh_in(
     cwd: &Path,
     timeout: Duration,
     merge_stderr: bool,
+    cap: Option<usize>,
 ) -> Result<Output, String> {
     let script = if merge_stderr {
         format!("exec 2>&1\n{script}")
@@ -113,8 +125,8 @@ fn run_sh_in(
     let mut child = cmd.spawn().map_err(|e| format!("cannot run sh: {e}"))?;
     let pgid = child.id() as libc::pid_t;
     registry.add(pgid);
-    let out = child.stdout.take().map(Capture::start);
-    let err = child.stderr.take().map(Capture::start);
+    let out = child.stdout.take().map(|p| Capture::start(p, cap));
+    let err = child.stderr.take().map(|p| Capture::start(p, cap));
 
     let status = wait_leader(&mut child, pgid, timeout, None);
     registry.remove(pgid);
@@ -225,13 +237,55 @@ fn wait_leader(
 /// Collects a pipe on a thread; `finish` does not wait for a pipe that a
 /// process outside the group keeps open.
 struct Capture {
-    buf: Arc<Mutex<Vec<u8>>>,
+    buf: Arc<Mutex<Buf>>,
     done: std::sync::mpsc::Receiver<()>,
 }
 
+/// What a pipe delivered. With a cap, `head` keeps the first half of it and
+/// `tail` the last half; what lies between is dropped.
+#[derive(Default)]
+struct Buf {
+    cap: Option<usize>,
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    dropped: usize,
+}
+
+impl Buf {
+    fn push(&mut self, mut data: &[u8]) {
+        let Some(cap) = self.cap else {
+            self.head.extend_from_slice(data);
+            return;
+        };
+        let half = cap / 2;
+        if self.head.len() < half {
+            let n = (half - self.head.len()).min(data.len());
+            self.head.extend_from_slice(&data[..n]);
+            data = &data[n..];
+        }
+        self.tail.extend(data);
+        while self.tail.len() > half {
+            self.tail.pop_front();
+            self.dropped += 1;
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        let mut v = self.head;
+        if self.dropped > 0 {
+            v.extend_from_slice(format!("\n... {} bytes not kept\n", self.dropped).as_bytes());
+        }
+        v.extend(self.tail);
+        v
+    }
+}
+
 impl Capture {
-    fn start<R: Read + Send + 'static>(mut pipe: R) -> Capture {
-        let buf = Arc::new(Mutex::new(Vec::new()));
+    fn start<R: Read + Send + 'static>(mut pipe: R, cap: Option<usize>) -> Capture {
+        let buf = Arc::new(Mutex::new(Buf {
+            cap,
+            ..Buf::default()
+        }));
         let (tx, done) = std::sync::mpsc::channel();
         let b = Arc::clone(&buf);
         std::thread::spawn(move || {
@@ -241,7 +295,7 @@ impl Capture {
                     break;
                 }
                 if let Ok(mut v) = b.lock() {
-                    v.extend_from_slice(&chunk[..n]);
+                    v.push(&chunk[..n]);
                 }
             }
             let _ = tx.send(());
@@ -251,7 +305,10 @@ impl Capture {
 
     fn finish(self) -> Vec<u8> {
         let _ = self.done.recv_timeout(PIPE_DRAIN);
-        self.buf.lock().map(|v| v.clone()).unwrap_or_default()
+        self.buf
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v).into_bytes())
+            .unwrap_or_default()
     }
 }
 
@@ -279,6 +336,30 @@ mod tests {
         assert_eq!(m.stdout, b"out\nerr\n");
         let s = run("kill -9 $$", Duration::from_secs(10));
         assert_eq!(s.status, Status::Signal(9));
+    }
+
+    #[test]
+    fn capped_output_keeps_head_and_tail() {
+        let o = run_sh_capped(
+            "i=0; while [ $i -lt 20000 ]; do echo line$i; i=$((i+1)); done",
+            Path::new("."),
+            Duration::from_secs(30),
+            1000,
+        )
+        .unwrap();
+        let text = String::from_utf8(o.stdout).unwrap();
+        assert!(text.len() <= 1040, "{}", text.len());
+        assert!(text.starts_with("line0\n"));
+        let total: usize = (0..20000).map(|i| format!("line{i}\n").len()).sum();
+        let kept = text.len() - text.lines().find(|l| l.starts_with("... ")).unwrap().len() - 2;
+        let n: usize = text
+            .lines()
+            .find_map(|l| l.strip_prefix("... ")?.strip_suffix(" bytes not kept"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(n + kept, total);
+        assert!(text.ends_with("line19999\n"));
     }
 
     #[test]
@@ -327,6 +408,7 @@ mod tests {
                 Path::new("."),
                 Duration::from_secs(60),
                 false,
+                None,
             )
             .unwrap()
         });

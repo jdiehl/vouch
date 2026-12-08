@@ -200,14 +200,17 @@ fn git_env_does_not_redirect_repo_resolution() {
 #[test]
 fn init_and_doctor_need_no_config_but_a_repo() {
     let r = repo(false);
-    for c in ["init", "doctor"] {
-        vouch()
-            .args([c, "--dir"])
-            .arg(r.path())
-            .assert()
-            .code(2)
-            .stderr(format!("vouch: {c}: not implemented yet\n"));
-    }
+    vouch()
+        .args(["doctor", "--dir"])
+        .arg(r.path())
+        .assert()
+        .code(2)
+        .stderr("vouch: doctor: not implemented yet\n");
+    vouch()
+        .args(["init", "--dir"])
+        .arg(r.path())
+        .assert()
+        .code(0);
     let t = tempfile::tempdir().unwrap();
     vouch()
         .args(["init", "--dir"])

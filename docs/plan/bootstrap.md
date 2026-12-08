@@ -50,7 +50,7 @@ Docs stay light in this project: one spec file, no area specs, no separate miles
 | I-06 | Execution: process groups, timeout and Ctrl-C kill, per-check log files with retention, re-hash after the run and discard on change — done | I-04, I-05 |
 | I-07 | Agent output: one line per check, failure excerpt (patterns + tail, ≤60 lines × 200 chars, <12 KB), warnings on pass, verdict line, `--json`; `plan` with reasons | I-06 |
 | I-07b | Agent queries: `plan --branch [--base]`, `which <path>`, `run --files`, `list`, `explain`, `log`, `last`, `config check` | I-07 |
-| I-07c | `vouch file <path>...` (per-file `on_file` checks for the after-edit hook) and `vouch init` | I-03 |
+| I-07c | `vouch file <path>...` (per-file `on_file` checks for the after-edit hook) and `vouch init` — done | I-03 |
 | I-08 | M1 acceptance: scenarios 1, 4, 5, 7, 8 as integration tests with stub checks | all above |
 
 ### M2 — the gate and the event log
