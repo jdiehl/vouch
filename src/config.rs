@@ -410,11 +410,14 @@ fn find_cycle(names: &[String], edges: &IndexMap<&str, &[String]>) -> Option<Vec
 #[derive(Debug, Clone)]
 pub struct PathMatcher {
     rules: Vec<(bool, GlobMatcher)>,
+    /// The glob of each rule without its `!`.
+    globs: Vec<String>,
 }
 
 impl PathMatcher {
     pub fn new(patterns: &[String]) -> Result<PathMatcher, String> {
         let mut rules = Vec::new();
+        let mut globs = Vec::new();
         for p in patterns {
             check_glob(p)?;
             let (exclude, g) = match p.strip_prefix('!') {
@@ -426,8 +429,21 @@ impl PathMatcher {
                 .build()
                 .map_err(|e| format!("invalid glob {p:?}: {e}"))?;
             rules.push((exclude, glob.compile_matcher()));
+            globs.push(g.to_string());
         }
-        Ok(PathMatcher { rules })
+        Ok(PathMatcher { rules, globs })
+    }
+
+    /// The last positive glob that matches `path`, when the path is matched
+    /// at all (a later exclude removes it).
+    pub fn matching_glob(&self, path: &str) -> Option<&str> {
+        let mut found = None;
+        for (i, (exclude, m)) in self.rules.iter().enumerate() {
+            if m.is_match(path) {
+                found = if *exclude { None } else { Some(i) };
+            }
+        }
+        found.map(|i| self.globs[i].as_str())
     }
 
     /// `path` is repo-relative with `/` separators.

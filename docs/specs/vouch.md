@@ -145,7 +145,7 @@ RF-REC-1, RN-EVT-1. Directory: `<git-common-dir>/vouch/` (in the main checkout t
 One JSON object per line, one `write` call on an `O_APPEND` file, at most 4096 bytes (a record line has fixed-size fields, so it is under 512 bytes):
 
 ```json
-{"v":1,"ts":"2026-12-08T10:15:00.123Z","check":"go-test","fp":"<64 hex>","outcome":"pass","attempts":1,"secs":12.4,"run":"r-20261208T101500-a1b2c3","wt":"<worktree id>"}
+{"v":1,"ts":"2026-12-08T10:15:00.123Z","check":"go-test","fp":"<64 hex>","outcome":"pass","attempts":1,"secs":12.4,"run":"r-20261208T101500123-a1b2c3","wt":"<worktree id>"}
 ```
 
 Outcomes recorded: `pass`, `flaky`, `findings`, `covered`, `fail`, `timeout`. A check has a pass for a fingerprint if a line has that `check` (its name without `@branch`), that `fp`, and outcome `pass`, `flaky`, `findings` or `covered`. A `covered` line also carries `by`, the fingerprint of the covering entry; a judge accepts it for entry E only if E's own config has a check that covers E's name and that covering entry's current fingerprint equals `by` and has a pass. A later `fail` does not remove a pass. A short write or a write error fails the command with exit 2. Readers ignore a line that does not parse, has an unknown `v`, or is the last line without a newline; `vouch doctor` counts them.
@@ -177,7 +177,7 @@ Gate events are written best effort: when the event log is not writable (a hook 
 - Retries: a `fail` (not `timeout`, not `findings`) runs again up to `retries` times. A pass on attempt `n` >= 2 is `flaky` (a pass; shown with the note `passed on attempt <n>`). All attempts write to the same log, separated by `# vouch: attempt <n>`.
 - After a check ends, its fingerprint is computed again from the same source. If it differs, the result is `discarded`: nothing is recorded, the note is `inputs changed during the run`, the verdict is `fail`.
 - `require` commands run for every check that will run (not for cached ones), in declaration order, before any check starts. The first failing one prints `vouch: precondition for <name> failed: <command>`, exits 2, and nothing runs or is recorded.
-- `run` selects the non-manual entries with no pass for their fingerprint. `--only <names>`: exactly these, cache ignored. `--all`: every entry including manual, cache ignored. `--files <path>...`: the smart run limited to checks whose `inputs` match a path.
+- `run` selects the non-manual entries with no pass for their fingerprint. `--only <names>`: exactly these, cache ignored. `--all`: every entry including manual, cache ignored. `--files <path>...`: the smart run limited to the checks the paths touch (see `plan --branch` in section 7 for what touches a check); a directory stands for the tracked and untracked files under it.
 - `covers`: if the covering and a covered check are both selected, only the covering one runs. When it passes, vouch records `covered` for the covered check under that check's own fingerprint; later runs treat it as cached like any pass. The user asserts the coverage: a covering check that does not read the covered check's inputs is a config error vouch cannot detect. A covered check that is not selected is unaffected. Coverage is per config entry (the protected entry is covered only by a protected entry).
 
 ## 6. Scheduler
@@ -198,7 +198,7 @@ Plain text, no colour when not a terminal. `--quiet` prints only the verdict lin
 ### `run`
 
 ```
-vouch: run r-20261208T101500-a1b2c3: 6 selected, 2 cached
+vouch: run r-20261208T101500123-a1b2c3: 6 selected, 2 cached
 pass      fmt         1.2s
 fail      go-test     12.4s
     | --- FAIL: TestX (0.00s)
@@ -232,7 +232,7 @@ manual   e2e
 covered  arch      by go-test
 ```
 
-Line: `<action padded to 8> <name padded> <reason>`. Reason kinds for `run` (JSON `kind`): `changed` (`<path> changed`, `added`, `removed`; up to 3 paths, then `and <n> more`), `definition` (`definition changed`), `global` (`global input <path> changed`), `env` (`env <NAME> changed`), `version` (`version <name> changed`), `none` (`no pass recorded`). They compare with the hint file written after each run (file map and component digests of the last fingerprint of that check); the hint is untrusted and never decides a pass. `plan --branch [--base <ref>]` ignores the cache and lists as `run` every check whose inputs match a file changed since `merge-base <base> HEAD`, reason `changed`. Exit 0 (2 on errors).
+Line: `<action padded to 8> <name padded> <reason>`. Reason kinds for `run` (JSON `kind`): `changed` (`<path> changed`, `added`, `removed`; up to 3 paths, then `and <n> more`), `definition` (`definition changed`), `global` (`global input <path> changed`), `env` (`env <NAME> changed`), `version` (`version <name> changed`), `none` (`no pass recorded`). They compare with the hint file written after each run (file map and component digests of the last fingerprint of that check); the hint is untrusted and never decides a pass. `plan --branch [--base <ref>]` lists the checks that the files changed since `merge-base <base> HEAD` touch, work tree included (staged, unstaged, deleted and untracked files); the cache applies as in a smart run, so a touched check with a pass is listed `cached`. A check is touched by a changed file that matches its `inputs` (reason `changed`), by any changed file that matches `[global] inputs` (`global input <path>`), by a changed `vouch.toml` (`vouch.toml changed`, local checks), and always when it has `computed` inputs (`computed inputs`) or no `inputs` (`no inputs: always`); JSON `kind` is `changed`, `global`, `config`, `computed` or `no_inputs`. `run --files` selects by the same rule. Selection may run too much, never too little. Exit 0 (2 on errors).
 
 ### `status [<ref>]` (default `HEAD`)
 
@@ -265,12 +265,12 @@ Valid on every command: one JSON object on one line, nothing else on stdout. Eve
             "reason":{"kind":"changed","paths":["internal/x.go"]}}]}
 {"version":1,"command":"status","ref":"HEAD","commit":"<40 hex>","verdict":"fail","exit":1,
  "checks":[{"check":"go-test","config":"protected","outcome":"missing","fp":"<64 hex>"}]}
-{"version":1,"command":"which","paths":[{"path":"a.go","run":[{"check":"go-test","glob":"**/*.go"}],"file":[]}]}
+{"version":1,"command":"which","paths":[{"path":"a.go","run":[{"check":"go-test","glob":"**/*.go"}],"file":[],"global":null}]}
 {"version":1,"command":"list","checks":[{"check":"go-test","manual":false,"after":["fmt"],"not_with":[],
  "timeout":"10m","last":"pass"}]}
 ```
 
-`config` is `local` (the worktree's, or for `status` the commit's own config) or `protected`. Plan `action` values: `run`, `cached`, `manual`, `covered`; `reason` is `null` unless `run`.
+`config` is `local` (the worktree's, or for `status` the commit's own config) or `protected`. Plan `action` values: `run`, `cached`, `manual`, `covered`; `reason` is `null` unless `run`. In `which`, `global` is the `[global] inputs` glob the path matches (it touches every check), else `null`. When entries are dropped to stay under 12 KB, a top-level `"omitted": N` counts them (`plan`, `which`, `list`).
 
 ## 8. CLI
 

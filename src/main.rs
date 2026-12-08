@@ -28,6 +28,11 @@ use std::process::ExitCode;
 
 const EXIT_USAGE: u8 = 2;
 
+/// The exit code of a query, or its error through `fail`.
+fn done(r: Result<ExitCode, String>, fail: &dyn Fn(&str) -> ExitCode) -> ExitCode {
+    r.unwrap_or_else(|msg| fail(&msg))
+}
+
 /// Print `vouch: <msg>` on stderr, the generic error object on stdout when
 /// `json`, and exit 2.
 fn usage_error(json: bool, command: &str, msg: &str) -> ExitCode {
@@ -119,7 +124,15 @@ fn main() -> ExitCode {
         Err(msg) => return fail(&msg),
     };
     match command {
-        Command::Run(args) => {
+        Command::Run(mut args) => {
+            if !args.files.is_empty() {
+                let rel = repo::relative_paths(&repo.root, cli.dir.as_deref(), &args.files)
+                    .and_then(|r| repo::expand_dirs(&repo.root, r));
+                match rel {
+                    Ok(rel) => args.files = rel.into_iter().map(Into::into).collect(),
+                    Err(msg) => return fail(&msg),
+                }
+            }
             let opts = run::Options {
                 jobs: cli.jobs,
                 fail_fast: if cli.fail_fast {
@@ -200,6 +213,22 @@ fn main() -> ExitCode {
             Ok(code) => code,
             Err(msg) => fail(&msg),
         },
+        Command::Which { paths } => {
+            let rel = match repo::relative_paths(&repo.root, cli.dir.as_deref(), &paths)
+                .and_then(|r| repo::expand_dirs(&repo.root, r))
+            {
+                Ok(r) => r,
+                Err(msg) => return fail(&msg),
+            };
+            done(run::which(&repo, &rel, cli.json), &fail)
+        }
+        Command::List => done(run::list(&repo, cli.json), &fail),
+        Command::Explain { check } => done(run::explain(&repo, &check, cli.json), &fail),
+        Command::Log { check, run: id } => done(
+            run::log(&repo, check.as_deref(), id.as_deref(), cli.json),
+            &fail,
+        ),
+        Command::Last => done(run::last(&repo, cli.json), &fail),
         Command::File { paths } => {
             match file::file(&repo, cli.dir.as_deref(), &paths, cli.quiet, cli.json) {
                 Ok(code) => code,

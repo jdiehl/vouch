@@ -90,11 +90,11 @@ fn unknown_subcommand_exits_2() {
 fn unimplemented_command_exits_2() {
     let r = repo(true);
     vouch()
-        .args(["list", "--dir"])
+        .args(["prune", "--dir"])
         .arg(r.path())
         .assert()
         .code(2)
-        .stderr("vouch: list: not implemented yet\n");
+        .stderr("vouch: prune: not implemented yet\n");
 }
 
 #[test]
@@ -169,8 +169,9 @@ fn args_after_double_dash_are_positionals() {
         .current_dir(r.path())
         .args(["which", "--", "--dir", "X", "extra"])
         .assert()
-        .code(2)
-        .stderr("vouch: which: not implemented yet\n");
+        .success()
+        .stdout(predicate::str::contains("--dir: no check"))
+        .stdout(predicate::str::contains("X: no check"));
 }
 
 #[test]
@@ -180,8 +181,7 @@ fn files_then_dir_accepted() {
         .args(["run", "--files", "a", "--dir"])
         .arg(r.path())
         .assert()
-        .code(2)
-        .stderr(predicate::str::contains("--files is not implemented yet"));
+        .success();
 }
 
 #[test]

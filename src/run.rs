@@ -21,8 +21,10 @@ use std::time::{Duration, Instant};
 
 mod output;
 mod plan;
+mod query;
 
 pub use plan::plan;
+pub use query::{explain, last, list, log, which};
 
 /// Time a `require` command may take.
 const REQUIRE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -114,12 +116,12 @@ fn worktree_id(root: &Path) -> String {
     sha256_hex(root.as_os_str().as_bytes())[..12].to_string()
 }
 
-/// `r-<UTC yyyymmddThhmmss>-<6 hex>`.
+/// `r-<UTC yyyymmddThhmmssmmm>-<6 hex>`: ids sort by start time.
 fn new_run_id(root: &Path) -> String {
     let ts = record::now_ts();
     let stamp: String = ts
         .chars()
-        .take(19)
+        .take(23)
         .filter(|c| c.is_ascii_digit() || *c == 'T')
         .collect();
     let seed = format!(
@@ -390,6 +392,108 @@ struct Selection {
     cover_by: Vec<Option<usize>>,
     /// Smart run only: an entry with a pass for its fingerprint.
     cached: Vec<bool>,
+    /// Limited selection only: why each entry is touched.
+    touch: Option<Vec<Option<Touch>>>,
+}
+
+/// Why a set of changed paths touches an entry. A path set that vouch cannot
+/// tie to an entry's inputs touches it: selection may run too much, never too
+/// little.
+#[derive(Clone)]
+pub(crate) enum Touch {
+    /// Changed paths that match the entry's own inputs.
+    Paths(Vec<(String, hint::Change)>),
+    /// A changed path matches `[global] inputs`.
+    Global(String),
+    /// The config file itself changed (its repository-relative path).
+    Config(String),
+    /// The entry has `computed` inputs.
+    Computed,
+    /// The entry has no inputs.
+    NoInputs,
+}
+
+impl Touch {
+    pub(crate) fn text(&self) -> String {
+        match self {
+            Touch::Paths(p) => hint::Reason::Changed(p.clone()).text(),
+            Touch::Global(p) => format!("global input {p}"),
+            Touch::Config(c) => format!("{c} changed"),
+            Touch::Computed => "computed inputs".to_string(),
+            Touch::NoInputs => "no inputs: always".to_string(),
+        }
+    }
+
+    pub(crate) fn json(&self) -> serde_json::Value {
+        match self {
+            Touch::Paths(p) => hint::Reason::Changed(p.clone()).json(),
+            Touch::Global(p) => hint::Reason::Global(p.clone()).json(),
+            Touch::Config(c) => serde_json::json!({"kind": "config", "path": c}),
+            Touch::Computed => serde_json::json!({"kind": "computed"}),
+            Touch::NoInputs => serde_json::json!({"kind": "no_inputs"}),
+        }
+    }
+}
+
+/// Whether `changes` touch `check`; `global` are the `[global] inputs` of the
+/// config the entry comes from, `config_path` is the entry's config file.
+fn touch_of(
+    check: &Check,
+    global: &[String],
+    config_path: Option<&str>,
+    changes: &[(String, hint::Change)],
+) -> Result<Option<Touch>, String> {
+    if !check.inputs.is_empty() {
+        let m = config::PathMatcher::new(&check.inputs)?;
+        let own: Vec<_> = changes
+            .iter()
+            .filter(|(p, _)| m.is_match(p))
+            .cloned()
+            .collect();
+        if !own.is_empty() {
+            return Ok(Some(Touch::Paths(own)));
+        }
+    }
+    if !global.is_empty() {
+        let g = config::PathMatcher::new(global)?;
+        if let Some((p, _)) = changes.iter().find(|(p, _)| g.is_match(p)) {
+            return Ok(Some(Touch::Global(p.clone())));
+        }
+    }
+    if let Some(c) = config_path.filter(|c| changes.iter().any(|(p, _)| p == c)) {
+        return Ok(Some(Touch::Config(c.to_string())));
+    }
+    if check.computed.is_some() {
+        return Ok(Some(Touch::Computed));
+    }
+    if check.inputs.is_empty() {
+        return Ok(Some(Touch::NoInputs));
+    }
+    Ok(None)
+}
+
+/// Per entry, whether `changes` touch it.
+fn touches(
+    items: &[Item],
+    local: &Config,
+    protected: Option<&Config>,
+    config_path: Option<&str>,
+    changes: &[(String, hint::Change)],
+) -> Result<Vec<Option<Touch>>, String> {
+    items
+        .iter()
+        .map(|item| match item.side {
+            Side::Local => touch_of(&item.check, &local.global.inputs, config_path, changes),
+            // Its own config is the protected tip's: a local edit of the
+            // file does not change it.
+            Side::Protected => touch_of(
+                &item.check,
+                protected.map_or(&[][..], |c| &c.global.inputs[..]),
+                None,
+                changes,
+            ),
+        })
+        .collect()
 }
 
 fn select(
@@ -397,11 +501,16 @@ fn select(
     covers: &[Vec<usize>],
     args: &RunArgs,
     loaded: &Loaded,
+    touch: Option<Vec<Option<Touch>>>,
 ) -> Result<Selection, String> {
     let n = items.len();
     let smart = !args.all && args.only.is_empty();
     let coverers = coverers_of(n, covers);
-    let has_pass = |x: usize| entry_has_pass(items, &coverers, loaded, x);
+    let touched: Vec<bool> = match &touch {
+        None => vec![true; n],
+        Some(t) => t.iter().map(Option::is_some).collect(),
+    };
+    let has_pass = |x: usize| touched[x] && entry_has_pass(items, &coverers, loaded, x);
     let mut cached = vec![false; n];
     let mut selected = vec![false; n];
     if args.all {
@@ -430,7 +539,7 @@ fn select(
                 continue;
             }
             cached[i] = has_pass(i);
-            selected[i] = !item.check.manual && !cached[i];
+            selected[i] = !item.check.manual && !cached[i] && touched[i];
         }
     }
     if !smart {
@@ -478,6 +587,7 @@ fn select(
         runs,
         cover_by,
         cached,
+        touch,
     })
 }
 
@@ -878,7 +988,13 @@ struct Prepared {
     sel: Selection,
 }
 
-fn prepare(repo: &Repo, args: &RunArgs) -> Result<Prepared, String> {
+/// `changed` (else `args.files`) limits a smart selection to the entries
+/// those paths touch; the cache is asked as in any smart run.
+fn prepare(
+    repo: &Repo,
+    args: &RunArgs,
+    changed: Option<&[(String, hint::Change)]>,
+) -> Result<Prepared, String> {
     let local = config::load_for(repo)?;
     let branch = normalize_branch(&repo.root, &record::protected_branch(&repo.root)?)?;
     let protected = load_protected(&repo.root, &branch)?;
@@ -902,7 +1018,41 @@ fn prepare(repo: &Repo, args: &RunArgs) -> Result<Prepared, String> {
 
     let record = Record::open(&repo.root)?;
     let loaded = record.read()?;
-    let sel = select(&items, &covers, args, &loaded)?;
+    let files: Vec<(String, hint::Change)> = args
+        .files
+        .iter()
+        .map(|p| (p.to_string_lossy().into_owned(), hint::Change::Changed))
+        .collect();
+    let changes = match changed {
+        Some(c) => Some(c),
+        None if !files.is_empty() => Some(&files[..]),
+        None => None,
+    };
+    let config_path = repo
+        .config
+        .as_ref()
+        .and_then(|c| {
+            let canon = repo
+                .root
+                .canonicalize()
+                .unwrap_or_else(|_| repo.root.clone());
+            c.strip_prefix(&repo.root)
+                .or_else(|_| c.strip_prefix(&canon))
+                .ok()
+                .or(Some(c.as_path()))
+        })
+        .map(|c| c.to_string_lossy().replace('\\', "/"));
+    let touch = match changes {
+        Some(c) => Some(touches(
+            &items,
+            &local,
+            protected.as_ref(),
+            config_path.as_deref(),
+            c,
+        )?),
+        None => None,
+    };
+    let sel = select(&items, &covers, args, &loaded, touch)?;
     Ok(Prepared {
         local,
         protected,
@@ -918,9 +1068,6 @@ fn prepare(repo: &Repo, args: &RunArgs) -> Result<Prepared, String> {
 }
 
 pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, String> {
-    if !args.files.is_empty() {
-        return Err("--files is not implemented yet".to_string());
-    }
     let started = Instant::now();
     install_signal_handlers();
     let Prepared {
@@ -934,7 +1081,7 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
         record,
         loaded: _,
         sel,
-    } = prepare(repo, args)?;
+    } = prepare(repo, args, None)?;
     let matchers = Matchers::new(&local.run.fail_patterns, &local.run.warn_patterns)?;
     let n_selected = sel.selected.iter().filter(|s| **s).count();
     let n_cached = sel.cached.iter().filter(|c| **c).count();

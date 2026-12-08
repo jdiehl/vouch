@@ -48,15 +48,15 @@ Docs stay light in this project: one spec file, no area specs, no separate miles
 | I-04 | Record: store next to the git common dir, atomic append, shared by worktrees; lookup by fingerprint — done | I-03 |
 | I-05 | Scheduler: parallel `jobs`/`auto`, `weight`, `after`, `not_with` (both ways), `exclusive`, `fail_fast`, "not run" propagation — done | I-02 |
 | I-06 | Execution: process groups, timeout and Ctrl-C kill, per-check log files with retention, re-hash after the run and discard on change — done | I-04, I-05 |
-| I-07 | Agent output: one line per check, failure excerpt (patterns + tail, ≤60 lines × 200 chars, <12 KB), warnings on pass, verdict line, `--json`; `plan` with reasons | I-06 |
-| I-07b | Agent queries: `plan --branch [--base]`, `which <path>`, `run --files`, `list`, `explain`, `log`, `last`, `config check` | I-07 |
+| I-07 | Agent output: one line per check, failure excerpt (patterns + tail, ≤60 lines × 200 chars, <12 KB), warnings on pass, verdict line, `--json`; `plan` with reasons — done | I-06 |
+| I-07b | Agent queries: `plan --branch [--base]`, `which <path>`, `run --files`, `list`, `explain`, `log`, `last`, `config check` — done | I-07 |
 | I-07c | `vouch file <path>...` (per-file `on_file` checks for the after-edit hook) and `vouch init` — done | I-03 |
 | I-08 | M1 acceptance: scenarios 1, 4, 5, 7, 8 as integration tests with stub checks | all above |
 
 ### M2 — the gate and the event log
 | ID | Increment | After |
 |---|---|---|
-| I-09 | `status [<ref>]` from `ls-tree` fingerprints | M1 |
+| I-09 | `status [<ref>]` from `ls-tree` fingerprints — done | M1 |
 | I-10 | `hooks install`: installed binary path, hooks written outside the branch; `reference-transaction` (fast-forward only, no merge commits, every gained commit passes, no deletion) and `pre-commit` (direct paths, staged content checked and recorded) | I-09 |
 | I-11 | Event log: JSONL, atomic concurrent append, gate decisions; reader command (`vouch events`) — done | I-04 |
 | I-11b | `hooks status`/`uninstall`, `vouch doctor`, `vouch prune` | I-10 |
@@ -103,7 +103,7 @@ Default: `vouch` with no command is `vouch run`, the smart run: only checks whos
 | `vouch run --all` | Every check including `manual` ones, cache ignored. |
 | `vouch run --files <path>...` | Smart run limited to the checks whose inputs match these paths. |
 | `vouch plan` | What a smart run would run now and why (`go-test ← internal/x.go changed`), and what it skips as passed. Runs nothing. |
-| `vouch plan --branch [--base <ref>]` | Which checks the branch's changes select since `merge-base <base> HEAD` (default base: the protected branch), cache ignored: "what does this branch need?" |
+| `vouch plan --branch [--base <ref>]` | Which checks the branch's changes select since `merge-base <base> HEAD` (default base: the protected branch), work tree and untracked files included; the checks the changes touch (own inputs, global inputs, changed config, computed or no inputs), with the cache applied as in a smart run: "what does this branch need?" |
 | `vouch which <path>...` | Which checks a file selects (its run checks and its `vouch file` checks), with the matching glob. Works for files that do not exist yet. |
 | `vouch file <path>...` | Per-file fast checks (`on_file = "rustfmt {file}"`) for the after-edit hook; never cached; bounded output. |
 | `vouch status [<ref>]` | Whether a commit passed (every required check has a pass for its fingerprint in that commit); exit 0/1; lists what is missing. |

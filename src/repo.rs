@@ -132,6 +132,104 @@ pub fn resolve(
     })
 }
 
+/// Repository-relative, `/`-separated forms of `paths`, which are relative to
+/// `dir` (else the working directory). The paths need not exist.
+pub fn relative_paths(
+    root: &Path,
+    dir: Option<&Path>,
+    paths: &[PathBuf],
+) -> Result<Vec<String>, String> {
+    use std::path::Component;
+    let base = match dir {
+        Some(d) => d
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", d.display()))?,
+        None => std::env::current_dir()
+            .and_then(|d| d.canonicalize())
+            .map_err(|e| format!("cannot read the working directory: {e}"))?,
+    };
+    let top = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut out = Vec::new();
+    for p in paths {
+        let joined = if p.is_absolute() {
+            p.clone()
+        } else {
+            base.join(p)
+        };
+        // Lexical normalisation: `.` and `..` need no file.
+        let mut norm = PathBuf::new();
+        for c in joined.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    norm.pop();
+                }
+                other => norm.push(other.as_os_str()),
+            }
+        }
+        let rel: PathBuf = if let Ok(r) = norm.strip_prefix(&top) {
+            r.to_path_buf()
+        } else {
+            // An absolute path through a symlinked prefix (a temp dir): the
+            // deepest ancestor that is the root; the rest is not resolved.
+            norm.ancestors()
+                .find(|a| a.canonicalize().is_ok_and(|c| c == top))
+                .and_then(|a| norm.strip_prefix(a).ok())
+                .map(Path::to_path_buf)
+                .ok_or_else(|| format!("{}: outside the repository", p.display()))?
+        };
+        let parts: Option<Vec<&str>> = rel.iter().map(|s| s.to_str()).collect();
+        let parts = parts.ok_or_else(|| format!("{}: not valid UTF-8", p.display()))?;
+        out.push(if parts.is_empty() {
+            ".".to_string()
+        } else {
+            parts.join("/")
+        });
+    }
+    Ok(out)
+}
+
+/// `rel` with every real directory replaced by the tracked and untracked
+/// files under it.
+pub fn expand_dirs(root: &Path, rel: Vec<String>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for p in rel {
+        let md = std::fs::symlink_metadata(root.join(&p));
+        // A path on disk that is not a directory is itself. A directory
+        // lists tracked and untracked files; a path that is gone lists the
+        // tracked files that were under it.
+        if md.as_ref().is_ok_and(|m| !m.is_dir()) {
+            out.push(p);
+            continue;
+        }
+        let flags = if md.is_ok() { "-co" } else { "-c" };
+        // The path is literal: a name like `:(glob)docs` is not a pathspec.
+        let o = git(root)
+            .arg("--literal-pathspecs")
+            .args(["ls-files", flags, "--exclude-standard", "-z", "--"])
+            .arg(&p)
+            .output()
+            .map_err(|e| format!("cannot run git: {e}"))?;
+        if !o.status.success() {
+            return Err(format!("cannot list files under {p}"));
+        }
+        let before = out.len();
+        for f in o.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+            out.push(
+                String::from_utf8(f.to_vec()).map_err(|_| "path is not valid UTF-8".to_string())?,
+            );
+        }
+        // A path with no files stays a path: the list must not become empty.
+        if out.len() == before {
+            out.push(p);
+        }
+    }
+    // First occurrence wins; the order the caller gave stays.
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
