@@ -633,3 +633,112 @@ fn install_uses_a_hooks_path_outside_every_work_tree() {
     assert_eq!(code(&o), 0, "{}", err(&o));
     assert!(h.path().join("reference-transaction").exists());
 }
+
+/// Break the trust of the record in `d` in one way, then check that `run` and
+/// `status` exit 2 naming the path and the reason, and that the gate refuses
+/// a fast-forward to a passed commit.
+fn trust_case(spoil: impl Fn(&Path), reason: &str) {
+    let t = setup();
+    let d = t.path();
+    let c = branch_commit(d, "feat", "two", true);
+    spoil(&d.join(".git/vouch"));
+    for args in [&["run"][..], &["status"][..]] {
+        let o = vouch(d, args);
+        assert_eq!(code(&o), 2, "{args:?}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains(reason), "{args:?}: {}", err(&o));
+        assert!(err(&o).contains(".git/vouch"), "{args:?}: {}", err(&o));
+    }
+    let o = git_try(d, &["merge", "--ff-only", "feat"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("cannot be trusted"), "{}", err(&o));
+    assert_ne!(main_at(d), c);
+}
+
+// Requirement: RF-REC-2
+#[test]
+fn pre_commit_refuses_a_direct_path_commit_on_an_untrusted_record() {
+    let t = setup();
+    let d = t.path();
+    write(d, "docs/d.md", "two");
+    assert_eq!(code(&vouch(d, &["run"])), 0);
+    std::fs::set_permissions(d.join(".git/vouch"), std::fs::Permissions::from_mode(0o770)).unwrap();
+    let o = git_try(d, &["commit", "-q", "-am", "x"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("cannot be trusted"), "{}", err(&o));
+    assert_eq!(git(d, &["log", "-1", "--format=%s"]), "init");
+}
+
+/// An extended ACL leaves the mode at 0700 yet lets others write.
+#[cfg(target_os = "macos")]
+// Requirement: RF-REC-2
+#[test]
+fn an_extended_acl_on_the_record_is_refused() {
+    let acl = |path: &Path, rule: &str| {
+        let o = Command::new("chmod")
+            .args(["+a", rule])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    trust_case(
+        |rec| {
+            acl(
+                rec,
+                "everyone allow add_file,delete_child,add_subdirectory,write",
+            );
+            acl(&rec.join("record.jsonl"), "everyone allow write,append");
+        },
+        "access control list",
+    );
+}
+
+// Requirement: RF-REC-2
+#[test]
+fn a_symlinked_record_dir_is_refused() {
+    trust_case(
+        |rec| {
+            let moved = rec.with_file_name("vouch-moved");
+            std::fs::rename(rec, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, rec).unwrap();
+        },
+        "symlink",
+    );
+}
+
+// Requirement: RF-REC-2
+#[test]
+fn a_symlinked_record_file_is_refused_by_the_commands_and_the_gate() {
+    trust_case(
+        |rec| {
+            let real = rec.join("real.jsonl");
+            std::fs::rename(rec.join("record.jsonl"), &real).unwrap();
+            std::os::unix::fs::symlink(&real, rec.join("record.jsonl")).unwrap();
+        },
+        "symlink",
+    );
+}
+
+// Requirement: RF-REC-2
+#[test]
+fn a_group_writable_record_dir_is_refused() {
+    trust_case(
+        |rec| std::fs::set_permissions(rec, std::fs::Permissions::from_mode(0o770)).unwrap(),
+        "group- or world-writable",
+    );
+}
+
+// Requirement: RF-REC-2
+#[test]
+fn a_world_writable_record_file_is_refused() {
+    trust_case(
+        |rec| {
+            std::fs::set_permissions(
+                rec.join("record.jsonl"),
+                std::fs::Permissions::from_mode(0o666),
+            )
+            .unwrap()
+        },
+        "group- or world-writable",
+    );
+}

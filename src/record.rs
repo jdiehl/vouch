@@ -237,7 +237,7 @@ impl Record {
 
     /// Create the directory (mode 0700) when it is missing, then verify it.
     pub fn ensure_dir(&self) -> Result<(), String> {
-        if !self.dir.exists() {
+        if std::fs::symlink_metadata(&self.dir).is_err() {
             DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -247,9 +247,37 @@ impl Record {
         self.verify_trust()
     }
 
-    /// The one place that decides whether the directory and its files can be
-    /// trusted. Nothing is checked yet.
+    /// The one place that decides whether the directory and the entries
+    /// vouch opens in it can be trusted: each must be owned by the current
+    /// user, not group- or world-writable and not a symlink. A missing
+    /// directory or entry is not a failure; parent paths are not checked.
     pub fn verify_trust(&self) -> Result<(), String> {
+        let euid = unsafe { libc::geteuid() };
+        for path in std::iter::once(self.dir.clone()).chain(
+            [RECORD_FILE, LOCK_FILE, "events.jsonl", "hints", "logs"]
+                .iter()
+                .map(|n| self.dir.join(n)),
+        ) {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => check_path(&path, &meta, euid)?,
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if path == self.dir {
+                        return Ok(());
+                    }
+                }
+                Err(e) => return Err(format!("cannot inspect {}: {e}", path.display())),
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the opened lock and record file themselves (fstat), so a swap
+    /// after `verify_trust` is caught.
+    fn verify_opened(&self, lock: &File, f: &File, file: &str) -> Result<(), String> {
+        let euid = unsafe { libc::geteuid() };
+        for (name, h) in [(LOCK_FILE, lock), (file, f)] {
+            check_handle(&self.dir.join(name), h, euid)?;
+        }
         Ok(())
     }
 
@@ -293,6 +321,7 @@ impl Record {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| err("cannot open", e))?;
+        self.verify_opened(&lock, &f, file)?;
         let mut buf = Vec::with_capacity(line.len() + 1);
         if ends_without_newline(&f).map_err(|e| err("cannot read", e))? {
             buf.push(b'\n');
@@ -312,25 +341,127 @@ impl Record {
 
     /// Read every usable line. A missing file is an empty record.
     pub fn read(&self) -> Result<Loaded, String> {
-        let path = self.file();
-        if self.dir.exists() {
-            self.verify_trust()?;
-        }
-        let read = || -> std::io::Result<Vec<u8>> {
-            let mut bytes = Vec::new();
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&path)?
-                .read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        match read() {
-            Ok(bytes) => Ok(parse(&bytes)),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Loaded::default()),
-            Err(e) => Err(format!("cannot read {}: {e}", path.display())),
-        }
+        Ok(self
+            .read_file(RECORD_FILE)?
+            .map_or_else(Loaded::default, |bytes| parse(&bytes)))
     }
+
+    /// The bytes of `file` in the directory, read through one opened handle
+    /// that is checked itself. `None` when the directory or file is missing.
+    pub fn read_file(&self, file: &str) -> Result<Option<Vec<u8>>, String> {
+        self.verify_trust()?;
+        let path = self.dir.join(file);
+        let mut f = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+        check_handle(&path, &f, unsafe { libc::geteuid() })?;
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        Ok(Some(bytes))
+    }
+}
+
+/// Why an entry of the record directory cannot be trusted, if it cannot.
+/// Pure, so the owner rule can be tested without a second user.
+fn trust_problem(is_symlink: bool, owner: u32, mode: u32, euid: u32) -> Option<&'static str> {
+    if is_symlink {
+        Some("it is a symlink")
+    } else if owner != euid {
+        Some("it is not owned by the current user")
+    } else if mode & 0o022 != 0 {
+        Some("it is group- or world-writable")
+    } else {
+        None
+    }
+}
+
+/// On Linux a POSIX ACL shows through the group bits of the mode (the mask),
+/// so the mode check covers it. macOS extended ACLs do not show in the mode,
+/// so any of them is refused.
+#[cfg(target_os = "macos")]
+mod acl {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    const ACL_TYPE_EXTENDED: c_int = 0x100;
+
+    extern "C" {
+        fn acl_get_link_np(path: *const c_char, ty: c_int) -> *mut c_void;
+        fn acl_get_fd_np(fd: c_int, ty: c_int) -> *mut c_void;
+        fn acl_free(obj: *mut c_void) -> c_int;
+    }
+
+    fn present(acl: *mut c_void) -> bool {
+        if acl.is_null() {
+            return false;
+        }
+        unsafe { acl_free(acl) };
+        true
+    }
+
+    pub fn on_path(path: &Path) -> bool {
+        let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        present(unsafe { acl_get_link_np(c.as_ptr(), ACL_TYPE_EXTENDED) })
+    }
+
+    pub fn on_fd(f: &std::fs::File) -> bool {
+        present(unsafe { acl_get_fd_np(f.as_raw_fd(), ACL_TYPE_EXTENDED) })
+    }
+}
+
+fn refuse(path: &Path, why: &str) -> String {
+    format!(
+        "the record cannot be trusted: {}: {why}; fix it (for example `chmod go-w`, `chown` to yourself) or remove it, and run vouch again",
+        path.display()
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn acl_reason(path: &Path) -> String {
+    format!(
+        "it has an access control list (remove it with chmod -N {})",
+        path.display()
+    )
+}
+
+/// Check an entry by path (`symlink_metadata`, no following).
+fn check_path(path: &Path, meta: &std::fs::Metadata, euid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(why) = trust_problem(meta.file_type().is_symlink(), meta.uid(), meta.mode(), euid) {
+        return Err(refuse(path, why));
+    }
+    #[cfg(target_os = "macos")]
+    if acl::on_path(path) {
+        return Err(refuse(path, &acl_reason(path)));
+    }
+    Ok(())
+}
+
+/// Check an opened file through its descriptor (fstat), not its path.
+fn check_handle(path: &Path, f: &File, euid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if let Some(why) = trust_problem(false, meta.uid(), meta.mode(), euid) {
+        return Err(refuse(path, why));
+    }
+    #[cfg(target_os = "macos")]
+    if acl::on_fd(f) {
+        return Err(refuse(path, &acl_reason(path)));
+    }
+    Ok(())
 }
 
 fn ends_without_newline(f: &File) -> std::io::Result<bool> {
@@ -443,6 +574,7 @@ impl Record {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| err("cannot open", e))?;
+        self.verify_opened(&lock, &f, file)?;
         let mut buf = Vec::with_capacity(line.len() + 1);
         if ends_without_newline(&f).map_err(|e| err("cannot read", e))? {
             buf.push(b'\n');
@@ -854,6 +986,33 @@ mod tests {
         e.run = "x".repeat(5000);
         assert!(rec.append(&e).is_err());
         assert!(rec.read().unwrap().entries.is_empty());
+    }
+
+    // Requirement: RF-REC-2
+    #[test]
+    fn trust_rule_by_owner_mode_and_symlink() {
+        // Another owner cannot be created without root: the rule is pure.
+        assert_eq!(trust_problem(false, 1000, 0o100600, 1000), None);
+        assert!(trust_problem(false, 0, 0o100600, 1000)
+            .unwrap()
+            .contains("not owned"));
+        assert!(trust_problem(false, 1000, 0o100620, 1000)
+            .unwrap()
+            .contains("writable"));
+        assert!(trust_problem(false, 1000, 0o040702, 1000)
+            .unwrap()
+            .contains("writable"));
+        assert!(trust_problem(true, 1000, 0o120777, 1000)
+            .unwrap()
+            .contains("symlink"));
+    }
+
+    // Requirement: RF-REC-2
+    #[test]
+    fn a_missing_record_dir_is_trusted() {
+        let t = repo();
+        let rec = Record::open(t.path()).unwrap();
+        rec.verify_trust().unwrap();
     }
 
     #[test]

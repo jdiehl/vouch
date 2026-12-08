@@ -305,7 +305,7 @@ Applies only when the current branch is the protected branch. If a staged path m
 
 ### Record trust
 
-RF-REC-2. vouch refuses (exit 2; the gate refuses) a record directory or a file in it that is not owned by the current user, is group- or world-writable, or is a symlink. Parent paths are not checked.
+RF-REC-2. vouch refuses (exit 2; the gate refuses) a record directory or a file in it that is not owned by the current user, is group- or world-writable, or is a symlink. On macOS an entry with an extended ACL is refused too. Parent paths are not checked.
 
 Known v1 limits, stated plainly:
 

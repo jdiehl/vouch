@@ -3,10 +3,7 @@
 use crate::record::{now_ts, Record, FORMAT_VERSION, MAX_LINE};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::fs::OpenOptions;
-use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 const EVENTS_FILE: &str = "events.jsonl";
@@ -328,21 +325,9 @@ fn now_ms() -> i64 {
 /// unparsable, unknown-`v` and an unterminated last line are skipped. A
 /// missing file is an empty list.
 pub fn read_lines(rec: &Record) -> Result<Vec<(String, Value)>, String> {
-    if rec.dir().exists() {
-        rec.verify_trust()?;
-    }
-    let path = rec.dir().join(EVENTS_FILE);
-    let mut bytes = Vec::new();
-    match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .and_then(|mut f| f.read_to_end(&mut bytes))
-    {
-        Ok(_) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    }
+    let Some(bytes) = rec.read_file(EVENTS_FILE)? else {
+        return Ok(Vec::new());
+    };
     let end = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
     let mut out = Vec::new();
     for raw in bytes[..end].split(|b| *b == b'\n') {
