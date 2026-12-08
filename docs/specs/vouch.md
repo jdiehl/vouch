@@ -164,11 +164,11 @@ Event log: `<dir>/events.jsonl`, append-only, same write rule as the record (RN-
 |---|---|
 | `run_start` | `run`, `cmd`, `source` (`worktree`, `index`, `commit`), `checks` (names selected to run) |
 | `check_start` | `run`, `check`, `fp`, `attempt` |
-| `check_end` | `run`, `check`, `fp`, `outcome`, `attempts`, `secs`, `log` (a `cached` result has `secs` 0 and no `log`) |
+| `check_end` | `run`, `check`, `fp`, `outcome`, `attempts`, `secs`, `log` (a `cached` result has `secs` 0 and no `log`; so have `covered` and `not_run` results, which also have no `log`, and a check whose fingerprint failed has `fp` null, `attempts` 0 and no `log`) |
 | `run_end` | `run`, `verdict` (`pass`, `fail`), `exit`, `secs` |
 | `gate` | `hook`, `ref`, `old`, `new`, `decision` (`allowed`, `refused`), `reason` (empty when allowed); for `pre-commit`: `ref` is the protected branch, `old` is HEAD, `new` is null |
 
-Gate events are written best effort: when the event log is not writable (a hook runs in the agent's sandbox), the decision goes to stderr only and stays the same. `vouch events [--since <time>] [--json]` prints events: human form `<ts> <kind> <key=value ...>`; `--json` prints JSON Lines (one event object per line, the lines unchanged), the one exception to "one object" in section 7. `--since` takes an RFC 3339 time or a duration (`2h`, `3d`).
+`vouch run` writes `run_start`, `check_start` (per attempt), `check_end` (every selected or cached entry, a cached one without running) and `run_end` under the record's write rule: a write error (of the record or of the event log) is collected and the command exits 2 at the end (the checks still ran). Its `run_end` then has `verdict` `fail` and `exit` 2, while each `check_end` keeps the outcome the check had, also when its record line could not be written; an error that ends the run early also writes `run_end` with exit 2, so every `run_start` has a `run_end`. With `--json` the error object of section 7 is printed alone. Gate events are written best effort: when the event log is not writable (a hook runs in the agent's sandbox), the decision goes to stderr only and stays the same. `vouch events [--since <time>] [--json]` prints events: human form `<ts> <kind> <key=value ...>`; `--json` prints JSON Lines (one event object per line, the lines unchanged), the one exception to "one object" in section 7. `--since` takes an RFC 3339 time or a duration (`2h`, `3d`).
 
 ## 5. Execution
 

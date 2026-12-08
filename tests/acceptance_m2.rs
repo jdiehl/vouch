@@ -224,6 +224,44 @@ fn ac6_two_worktrees_running_at_once_leave_a_sound_record_and_event_log() {
     // Gate events are best effort: a contended write may be dropped, so at
     // least one per iteration (the lines all parsed above).
     assert!(ev.lines().count() >= iterations, "{ev}");
+    // Run events are not best effort: every run and every check is there.
+    let kinds: Vec<String> = ev
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            v["kind"].as_str().unwrap().to_string()
+        })
+        .collect();
+    let count = |k: &str| kinds.iter().filter(|x| x.as_str() == k).count();
+    assert_eq!(count("run_start"), 2 * iterations, "{ev}");
+    assert_eq!(count("run_end"), 2 * iterations, "{ev}");
+    assert_eq!(count("check_start"), 3 * 2 * iterations, "{ev}");
+    assert_eq!(count("check_end"), 3 * 2 * iterations, "{ev}");
+    // Each run has its own id and exactly its own events.
+    let mut by_run: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for l in ev.lines() {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        if let Some(r) = v["run"].as_str() {
+            by_run
+                .entry(r.to_string())
+                .or_default()
+                .push(v["kind"].as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(by_run.len(), 2 * iterations, "{ev}");
+    for (run, ks) in &by_run {
+        let n = |k: &str| ks.iter().filter(|x| x.as_str() == k).count();
+        assert_eq!(
+            (
+                n("run_start"),
+                n("check_start"),
+                n("check_end"),
+                n("run_end")
+            ),
+            (1, 3, 3, 1),
+            "{run}: {ks:?}"
+        );
+    }
 }
 
 #[test]

@@ -2,6 +2,7 @@
 
 use crate::cli::RunArgs;
 use crate::config::{self, Check, Config};
+use crate::events::{self, Event};
 use crate::excerpt::Matchers;
 use crate::fingerprint::{Fingerprinter, Parts, Shared, Source};
 use crate::hint;
@@ -637,7 +638,60 @@ struct Ctx<'a> {
     /// The fingerprint components of each entry, for its hint.
     parts: Vec<Option<Parts>>,
     results: Mutex<Vec<Option<Done>>>,
-    errors: Mutex<Vec<String>>,
+    errors: &'a Mutex<Vec<String>>,
+}
+
+/// Write one event; a failure is collected like a failed record write.
+fn emit(record: &Record, errors: &Mutex<Vec<String>>, event: &Event) {
+    if let Err(msg) = events::append(record, event) {
+        lock(errors).push(msg);
+    }
+}
+
+/// Pairs every `run_start` with a `run_end`: when `run` returns early (an
+/// error after the start), the drop writes `run_end` with exit 2.
+struct RunEndGuard<'a> {
+    record: &'a Record,
+    wt: &'a str,
+    run: &'a str,
+    started: Instant,
+    armed: bool,
+}
+
+impl Drop for RunEndGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let secs = self.started.elapsed().as_secs_f64();
+            let _ = events::append(
+                self.record,
+                &Event::run_end(self.wt, self.run, "fail", 2, secs),
+            );
+        }
+    }
+}
+
+/// The `check_end` event of an entry; `log` is `None` for a result without one.
+fn end_event(
+    wt: &str,
+    run: &str,
+    item: &Item,
+    outcome: Outcome,
+    attempts: u32,
+    secs: f64,
+    log: Option<&Path>,
+) -> Event {
+    let fp = item.fp.as_deref().ok();
+    let log = log.map(|p| p.to_string_lossy().into_owned());
+    Event::check_end(
+        wt,
+        run,
+        &item.key,
+        fp,
+        outcome.as_str(),
+        attempts,
+        secs,
+        log.as_deref(),
+    )
 }
 
 impl Ctx<'_> {
@@ -688,7 +742,7 @@ impl Ctx<'_> {
         e.wt = self.wt.clone();
         e.by = by.map(str::to_string);
         if let Err(msg) = self.record.append(&e) {
-            lock(&self.errors).push(msg);
+            lock(self.errors).push(msg);
         }
     }
 }
@@ -725,6 +779,11 @@ fn run_item(ctx: &Ctx, idx: usize, stop: &AtomicBool) -> Done {
         if attempt >= 2 {
             let _ = writeln!(log, "# vouch: attempt {attempt}");
         }
+        emit(
+            ctx.record,
+            ctx.errors,
+            &Event::check_start(&ctx.wt, &ctx.run_id, &item.key, &fp, attempt),
+        );
         let ran = log
             .try_clone()
             .map_err(|e| format!("cannot use the log file: {e}"))
@@ -1138,10 +1197,41 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
     let mut header = String::new();
     let mut shown_run: Option<String> = None;
 
+    // Event writes fail like record writes: collected, the command exits 2.
+    let event_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let wt = worktree_id(&repo.root);
+    let run_id = new_run_id(&repo.root);
+    let cmd_line = std::iter::once("vouch".to_string())
+        .chain(
+            std::env::args_os()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned()),
+        )
+        .collect::<Vec<_>>()
+        .join(" ");
+    let selected_names: Vec<String> = items
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| sel.selected[*i])
+        .map(|(_, it)| it.key.clone())
+        .collect();
+    emit(
+        &record,
+        &event_errors,
+        &Event::run_start(&wt, &run_id, &cmd_line, "worktree", &selected_names),
+    );
+    let mut end_guard = RunEndGuard {
+        record: &record,
+        wt: &wt,
+        run: &run_id,
+        started,
+        armed: true,
+    };
+    // Entries whose `check_end` was written when they ended.
+    let ended: Mutex<Vec<bool>> = Mutex::new(vec![false; items.len()]);
+
     if n_selected > 0 {
         record.ensure_dir()?;
-        let wt = worktree_id(&repo.root);
-        let run_id = new_run_id(&repo.root);
         let wt_dir = record.dir().join("logs").join(&wt);
         let run_dir = wt_dir.join(&run_id);
         std::fs::create_dir_all(&run_dir)
@@ -1246,7 +1336,7 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             covers_run,
             parts,
             results: Mutex::new((0..items.len()).map(|_| None).collect()),
-            errors: Mutex::new(Vec::new()),
+            errors: &event_errors,
         };
         let jobs = opts
             .jobs
@@ -1262,11 +1352,22 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             }
             let done = run_item(&ctx, idx, stop);
             let outcome = done.outcome;
+            let ev = end_event(
+                &wt,
+                &run_id,
+                &items[idx],
+                outcome,
+                done.attempts.unwrap_or(0),
+                done.secs,
+                done.log.as_deref(),
+            );
+            emit(&record, &event_errors, &ev);
+            lock(&ended)[idx] = true;
             lock(&ctx.results)[idx] = Some(done);
             outcome
         });
         cancelled = SIGNALLED.load(Ordering::SeqCst);
-        errors.extend(lock(&ctx.errors).drain(..));
+        errors.extend(lock(ctx.errors).drain(..));
         let mut results = std::mem::take(&mut *lock(&ctx.results));
 
         let report_of: HashMap<&str, &scheduler::Report> =
@@ -1275,6 +1376,11 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             if !sel.selected[i] {
                 if sel.cached[i] {
                     lines.push(Line::of(item, Outcome::Cached));
+                    emit(
+                        &record,
+                        &event_errors,
+                        &end_event(&wt, &run_id, item, Outcome::Cached, 0, 0.0, None),
+                    );
                 }
                 continue;
             }
@@ -1305,6 +1411,19 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             } else {
                 secs
             };
+            if !lock(&ended)[i] {
+                let tries = attempts.unwrap_or(u32::from(outcome == Outcome::Covered));
+                let ev = end_event(
+                    &wt,
+                    &run_id,
+                    item,
+                    outcome,
+                    tries,
+                    secs.unwrap_or(0.0),
+                    log.as_deref(),
+                );
+                emit(&record, &event_errors, &ev);
+            }
             lines.push(Line {
                 secs,
                 note,
@@ -1320,6 +1439,11 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
         for (i, item) in items.iter().enumerate() {
             if sel.cached[i] {
                 lines.push(Line::of(item, Outcome::Cached));
+                emit(
+                    &record,
+                    &event_errors,
+                    &end_event(&wt, &run_id, item, Outcome::Cached, 0, 0.0, None),
+                );
             }
         }
     }
@@ -1328,6 +1452,21 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
     let (verdict_line, failed) = verdict(&lines, n_selected, cancelled, total);
     let any_findings = lines.iter().any(|l| l.outcome == Outcome::Findings);
     let exit = u8::from(failed || any_findings);
+    // A write that failed earlier (record or events) makes the run exit 2,
+    // and the end event says so.
+    errors.extend(lock(&event_errors).drain(..));
+    let (end_word, end_exit) = if errors.is_empty() {
+        (if failed { "fail" } else { "pass" }, exit)
+    } else {
+        ("fail", 2)
+    };
+    emit(
+        &record,
+        &event_errors,
+        &Event::run_end(&wt, &run_id, end_word, end_exit, total),
+    );
+    end_guard.armed = false;
+    errors.extend(lock(&event_errors).drain(..));
     if opts.json {
         if let Some(e) = errors.first() {
             return Err(e.clone());

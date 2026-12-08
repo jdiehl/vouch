@@ -62,13 +62,14 @@ impl Event {
         )
     }
 
-    /// `log` is `None` for a `cached` result.
+    /// `log` is `None` for a result without one; `fp` is `None` (JSON null)
+    /// when the fingerprint could not be computed.
     #[allow(clippy::too_many_arguments)]
     pub fn check_end(
         wt: &str,
         run: &str,
         check: &str,
-        fp: &str,
+        fp: Option<&str>,
         outcome: &str,
         attempts: u32,
         secs: f64,
@@ -77,7 +78,7 @@ impl Event {
         let mut more = vec![
             ("run", run.into()),
             ("check", check.into()),
-            ("fp", fp.into()),
+            ("fp", fp.map_or(Value::Null, Value::from)),
             ("outcome", outcome.into()),
             ("attempts", attempts.into()),
             ("secs", secs.into()),
