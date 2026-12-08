@@ -1,0 +1,347 @@
+//! `vouch status [<ref>]`: whether a commit passed every required check.
+
+use crate::config::Config;
+use crate::fingerprint::{is_computed_error, Fingerprinter, Source};
+use crate::record::{self, Loaded, Record};
+use crate::repo::{git, Repo};
+use crate::run::{self, Side};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::Ordering;
+
+/// One required entry without a pass.
+#[derive(Debug, Clone)]
+pub struct Missing {
+    /// The check's name in the record.
+    pub name: String,
+    /// The shown name: `<name>@<branch>` for a protected entry.
+    pub key: String,
+    /// The config that defines the entry.
+    pub side: Side,
+    /// `None` when the entry's `computed` command failed.
+    pub fp: Option<String>,
+}
+
+/// What `status` found at one commit.
+#[derive(Debug, Clone)]
+pub struct Judgement {
+    /// The full id of the commit.
+    pub commit: String,
+    /// Required entries (not manual, with a command).
+    pub entries: usize,
+    pub missing: Vec<Missing>,
+}
+
+impl Judgement {
+    pub fn passed(&self) -> bool {
+        self.missing.is_empty()
+    }
+}
+
+fn git_out(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    git(root)
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))
+}
+
+fn resolve_commit(root: &Path, rev: &str) -> Result<String, String> {
+    if rev.starts_with('-') || rev.is_empty() {
+        return Err(format!("invalid ref: {rev}"));
+    }
+    let o = git_out(
+        root,
+        &["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")],
+    )?;
+    if !o.status.success() {
+        return Err(format!("unknown ref: {rev}"));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// A plain export of `commit` in a temporary directory, for `computed`
+/// commands: a temporary index, then checkout-index.
+fn export_commit(root: &Path, commit: &str) -> Result<tempfile::TempDir, String> {
+    let idx_dir = tempfile::tempdir().map_err(|e| format!("cannot create a temp dir: {e}"))?;
+    let idx = idx_dir.path().join("index");
+    let out = tempfile::tempdir().map_err(|e| format!("cannot create a temp dir: {e}"))?;
+    let o = git(root)
+        .args(["read-tree", commit])
+        .env("GIT_INDEX_FILE", &idx)
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("cannot read the tree of {commit}"));
+    }
+    let o = git(root)
+        .args([
+            "checkout-index",
+            "-a",
+            &format!("--prefix={}/", out.path().display()),
+        ])
+        .env("GIT_INDEX_FILE", &idx)
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("cannot export {commit}"));
+    }
+    Ok(out)
+}
+
+/// Judge `rev` against the union of its own `vouch.toml` and the protected
+/// branch's. Prints nothing.
+pub fn judge(repo: &Repo, rev: &str) -> Result<Judgement, String> {
+    let root = &repo.root;
+    let branch = run::normalize_branch(root, &record::protected_branch(root)?)?;
+    let protected = run::load_protected(root, &branch)?;
+    let commit = resolve_commit(root, rev)?;
+    let loaded = Record::open(root)?.read()?;
+    judge_with(root, &commit, &branch, protected, &loaded)
+}
+
+/// Like [`fingerprints`](run::fingerprints), but stops starting `computed`
+/// commands once the process was signalled.
+fn fingerprints(
+    fpr: &mut Fingerprinter,
+    cfg: &Config,
+    shared: &crate::fingerprint::Shared,
+) -> run::Fingerprints {
+    cfg.check
+        .iter()
+        .map(|(n, c)| {
+            let fp = if run::SIGNALLED.load(Ordering::SeqCst) {
+                Err("interrupted".to_string())
+            } else {
+                fpr.check(shared, c)
+            };
+            (n.clone(), fp)
+        })
+        .collect()
+}
+
+/// [`judge`] with everything the gate resolves itself: the commit id, the
+/// protected side (its config as it was before the update) and the record
+/// loaded once for the decision.
+pub fn judge_with(
+    root: &Path,
+    commit: &str,
+    branch: &str,
+    protected: Option<Config>,
+    loaded: &Loaded,
+) -> Result<Judgement, String> {
+    let commit = commit.to_string();
+    let short = &commit[..commit.len().min(7)];
+    let local = run::load_config_at(root, &commit, short)?;
+    if run::SIGNALLED.load(Ordering::SeqCst) {
+        return Err("interrupted".to_string());
+    }
+    if local.is_none() && protected.is_none() {
+        return Err(format!("no vouch.toml at {short} or on {branch}"));
+    }
+    let local = local.unwrap_or_default();
+
+    // `computed` commands run in an export of the commit; no export is made
+    // when no check has one.
+    let needs_export = local
+        .check
+        .values()
+        .chain(protected.iter().flat_map(|p| p.check.values()))
+        .any(|c| c.computed.is_some());
+    let export = if needs_export {
+        Some(export_commit(root, &commit)?)
+    } else {
+        None
+    };
+    let export_dir = export
+        .as_ref()
+        .map_or_else(|| root.to_path_buf(), |e| e.path().to_path_buf());
+    let mut fpr = Fingerprinter::new(
+        root,
+        Source::Commit {
+            rev: commit.clone(),
+            export_dir,
+        },
+    )?;
+    let local_shared = fpr.shared(&local)?;
+    let protected_shared = protected.as_ref().map(|c| fpr.shared(c)).transpose()?;
+    let local_fps = fingerprints(&mut fpr, &local, &local_shared);
+    let protected_fps = match (&protected, &protected_shared) {
+        (Some(c), Some(s)) => Some(fingerprints(&mut fpr, c, s)),
+        _ => None,
+    };
+    let (items, map) = run::build_items(
+        &local,
+        protected.as_ref(),
+        branch,
+        &local_fps,
+        protected_fps.as_ref(),
+    );
+    let covers = run::covers_of(&items, &map);
+    let coverers = run::coverers_of(items.len(), &covers);
+
+    let mut entries = 0;
+    let mut missing = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if !item.has_command() || item.check.manual {
+            continue;
+        }
+        // A failing `computed` command makes the entry missing; any other
+        // fingerprint error is an error of the command.
+        let fp = match &item.fp {
+            Ok(fp) => Some(fp.clone()),
+            Err(e) if is_computed_error(e) => None,
+            Err(e) => return Err(format!("check {}: {e}", item.key)),
+        };
+        entries += 1;
+        if !run::entry_has_pass(&items, &coverers, loaded, i) {
+            missing.push(Missing {
+                name: item.name.clone(),
+                key: item.key.clone(),
+                side: item.side,
+                fp,
+            });
+        }
+    }
+    Ok(Judgement {
+        commit,
+        entries,
+        missing,
+    })
+}
+
+fn config_label(side: Side) -> &'static str {
+    match side {
+        Side::Local => "commit config",
+        Side::Protected => "protected branch config",
+    }
+}
+
+/// `vouch status`: print the judgement and give the exit code.
+pub fn status(repo: &Repo, git_ref: Option<&str>, json: bool) -> Result<ExitCode, String> {
+    let rev = git_ref.unwrap_or("HEAD");
+    run::install_signal_handlers();
+    let judged = judge(repo, rev);
+    // The temporary export is gone by now: `judge` has returned.
+    if run::SIGNALLED.load(Ordering::SeqCst) {
+        eprintln!("vouch: interrupted");
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"version": 1, "command": "status",
+                    "error": {"exit": 1, "message": "interrupted"}})
+            );
+        }
+        return Ok(ExitCode::from(1));
+    }
+    let j = judged?;
+    let short = &j.commit[..7];
+    let code = u8::from(!j.passed());
+    if json {
+        let checks: Vec<_> = j
+            .missing
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "check": m.name,
+                    "config": match m.side { Side::Local => "local", Side::Protected => "protected" },
+                    "outcome": "missing",
+                    "fp": m.fp,
+                })
+            })
+            .collect();
+        let obj = serde_json::json!({
+            "version": 1,
+            "command": "status",
+            "ref": rev,
+            "commit": j.commit,
+            "verdict": if j.passed() { "pass" } else { "fail" },
+            "exit": code,
+            "checks": checks,
+        });
+        println!("{obj}");
+    } else {
+        let width = j.missing.iter().map(|m| m.name.len()).max().unwrap_or(0);
+        for m in &j.missing {
+            println!(
+                "{:<9} {:<width$} {}",
+                "missing",
+                m.name,
+                config_label(m.side)
+            );
+        }
+        if j.passed() {
+            println!(
+                "vouch status: pass: {} entries passed at {short}",
+                j.entries
+            );
+        } else {
+            let names: Vec<&str> = j.missing.iter().map(|m| m.key.as_str()).collect();
+            println!(
+                "vouch status: fail: {} of {} entries missing at {short} ({})",
+                j.missing.len(),
+                j.entries,
+                names.join(", ")
+            );
+        }
+    }
+    Ok(ExitCode::from(code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::Entry;
+
+    fn g(dir: &Path, args: &[&str]) {
+        let s = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(s.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn the_record_passed_in_decides_not_the_one_of_the_cwd() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        g(d, &["init", "-q", "--initial-branch=main"]);
+        g(d, &["config", "user.name", "T"]);
+        g(d, &["config", "user.email", "t@example.com"]);
+        g(d, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(
+            d.join("vouch.toml"),
+            "[check.t]\nrun = \"true\"\ninputs = [\"a.txt\"]\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("a.txt"), "one").unwrap();
+        g(d, &["add", "."]);
+        g(d, &["commit", "-q", "-m", "init"]);
+        let repo = Repo {
+            root: d.canonicalize().unwrap(),
+            config: None,
+        };
+        let commit = resolve_commit(&repo.root, "HEAD").unwrap();
+        let none = Loaded::default();
+        let first = judge_with(&repo.root, &commit, "main", None, &none).unwrap();
+        let fp = first.missing[0].fp.clone().unwrap();
+
+        // The record of the working directory has the pass.
+        Record::open(&repo.root)
+            .unwrap()
+            .append(&Entry::new("t", &fp, "pass"))
+            .unwrap();
+        assert!(judge(&repo, "HEAD").unwrap().passed());
+        // The gate passes a record of its own: it lacks the pass.
+        let j = judge_with(&repo.root, &commit, "main", None, &none).unwrap();
+        assert_eq!(j.missing.len(), 1);
+        let with = Loaded {
+            entries: vec![Entry::new("t", &fp, "pass")],
+            ..Loaded::default()
+        };
+        assert!(judge_with(&repo.root, &commit, "main", None, &with)
+            .unwrap()
+            .passed());
+    }
+}

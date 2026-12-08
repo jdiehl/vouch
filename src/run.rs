@@ -29,7 +29,7 @@ pub struct Options {
 }
 
 /// Set by the signal handler (SIGINT, SIGTERM): the run is cancelled.
-static SIGNALLED: AtomicBool = AtomicBool::new(false);
+pub(crate) static SIGNALLED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
     SIGNALLED.store(true, Ordering::SeqCst);
@@ -38,7 +38,7 @@ extern "C" fn on_signal(_: libc::c_int) {
 /// Handle SIGINT and SIGTERM: the scheduler sees the flag and cancels; the
 /// watcher signals the live groups at once and kills what is left after the
 /// grace period.
-fn install_signal_handlers() {
+pub(crate) fn install_signal_handlers() {
     // SAFETY: the handler only stores into an atomic.
     unsafe {
         let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
@@ -56,7 +56,7 @@ fn install_signal_handlers() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Side {
+pub(crate) enum Side {
     Local,
     Protected,
 }
@@ -71,20 +71,20 @@ impl Side {
 }
 
 /// One check of one config (or of both, collapsed).
-struct Item {
+pub(crate) struct Item {
     /// Shown name: `<name>`, or `<name>@<branch>` for a protected entry.
-    key: String,
+    pub(crate) key: String,
     /// The name in the record.
-    name: String,
-    side: Side,
-    check: Check,
+    pub(crate) name: String,
+    pub(crate) side: Side,
+    pub(crate) check: Check,
     /// `require` commands, in the order they run.
-    requires: Vec<String>,
-    fp: Result<String, String>,
+    pub(crate) requires: Vec<String>,
+    pub(crate) fp: Result<String, String>,
 }
 
 impl Item {
-    fn has_command(&self) -> bool {
+    pub(crate) fn has_command(&self) -> bool {
         self.check.run.is_some()
     }
 }
@@ -128,7 +128,7 @@ fn new_run_id(root: &Path) -> String {
 
 /// The protected branch as a short name: one leading `refs/heads/` is
 /// stripped and the result must be a valid branch name.
-fn normalize_branch(root: &Path, raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_branch(root: &Path, raw: &str) -> Result<String, String> {
     let name = raw.strip_prefix("refs/heads/").unwrap_or(raw);
     let bad = || format!("invalid vouch.branch: {raw}");
     if name.is_empty() || name.starts_with('-') {
@@ -147,23 +147,60 @@ fn normalize_branch(root: &Path, raw: &str) -> Result<String, String> {
 
 /// The config of the protected tip; `None` when the branch or the file does
 /// not exist.
-fn load_protected(root: &Path, branch: &str) -> Result<Option<Config>, String> {
+pub(crate) fn load_protected(root: &Path, branch: &str) -> Result<Option<Config>, String> {
     let full = format!("refs/heads/{branch}");
+    // Only an absent ref means no protected config; a ref that exists but is
+    // broken is an error (load_config_at).
+    let o = git(root)
+        .args(["show-ref", "--verify", "-q", &full])
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    match o.status.code() {
+        Some(0) => {}
+        Some(1) => {
+            // show-ref also exits 1 for a loose ref file with garbage or a
+            // dangling symref; for-each-ref skips those too. A file at the
+            // ref's place means the ref exists and is broken.
+            let c = git(root)
+                .args(["rev-parse", "--git-common-dir"])
+                .output()
+                .map_err(|e| format!("cannot run git: {e}"))?;
+            if !c.status.success() {
+                return Err(format!("cannot read branch {branch}"));
+            }
+            let printed = String::from_utf8_lossy(&c.stdout).trim_end().to_string();
+            let loose = root.join(printed).join(&full);
+            // A directory is a branch like `main/x`, not a broken `main`.
+            if std::fs::symlink_metadata(&loose).is_ok_and(|m| !m.is_dir()) {
+                return Err(format!("{branch} does not resolve to a commit"));
+            }
+            return Ok(None);
+        }
+        _ => return Err(format!("cannot read branch {branch}")),
+    }
+    load_config_at(root, &full, branch)
+}
+
+/// The `vouch.toml` of the commit `full` names (a full ref or a commit id);
+/// `None` when the commit has no file; a name that is not a commit is an
+/// error. `label` names it in errors.
+pub(crate) fn load_config_at(
+    root: &Path,
+    full: &str,
+    label: &str,
+) -> Result<Option<Config>, String> {
+    let branch = label;
     let run_git = |args: &[&str]| {
         git(root)
             .args(args)
             .output()
             .map_err(|e| format!("cannot run git: {e}"))
     };
-    // A missing branch or a branch without the file means no protected
-    // config; any other git failure is an error.
     let o = run_git(&["rev-parse", "--verify", "-q", &format!("{full}^{{commit}}")])?;
-    match o.status.code() {
-        Some(0) => {}
-        Some(1) => return Ok(None),
-        _ => return Err(format!("cannot read branch {branch}")),
+    if !o.status.success() {
+        return Err(format!("{branch} does not resolve to a commit"));
     }
-    let o = run_git(&["ls-tree", "-z", "--name-only", &full, "--", "vouch.toml"])?;
+    let o = run_git(&["ls-tree", "-z", "--name-only", full, "--", "vouch.toml"])?;
     if !o.status.success() {
         return Err(format!("cannot read vouch.toml on {branch}"));
     }
@@ -181,9 +218,9 @@ fn load_protected(root: &Path, branch: &str) -> Result<Option<Config>, String> {
         .map_err(|m| format!("vouch.toml on {branch}: {m}"))
 }
 
-type Fingerprints = HashMap<String, Result<String, String>>;
+pub(crate) type Fingerprints = HashMap<String, Result<String, String>>;
 
-fn fingerprints(fpr: &mut Fingerprinter, cfg: &Config, shared: &Shared) -> Fingerprints {
+pub(crate) fn fingerprints(fpr: &mut Fingerprinter, cfg: &Config, shared: &Shared) -> Fingerprints {
     cfg.check
         .iter()
         .map(|(n, c)| (n.clone(), fpr.check(shared, c)))
@@ -205,7 +242,7 @@ fn coverers<'a>(cfg: &'a Config, name: &str) -> BTreeSet<&'a str> {
 
 /// The entries of both configs: the local checks in declaration order, then
 /// the protected ones that did not collapse into a local one.
-fn build_items(
+pub(crate) fn build_items(
     local: &Config,
     protected: Option<&Config>,
     branch: &str,
@@ -293,7 +330,7 @@ fn build_items(
 }
 
 /// Indices of the items that `covers` names, per covering item.
-fn covers_of(items: &[Item], map: &HashMap<(Side, String), usize>) -> Vec<Vec<usize>> {
+pub(crate) fn covers_of(items: &[Item], map: &HashMap<(Side, String), usize>) -> Vec<Vec<usize>> {
     items
         .iter()
         .map(|y| {
@@ -304,6 +341,37 @@ fn covers_of(items: &[Item], map: &HashMap<(Side, String), usize>) -> Vec<Vec<us
                 .collect()
         })
         .collect()
+}
+
+/// Per entry, the entries that cover it.
+pub(crate) fn coverers_of(n: usize, covers: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut coverers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (y, xs) in covers.iter().enumerate() {
+        for &x in xs {
+            if x != y {
+                coverers[x].push(y);
+            }
+        }
+    }
+    coverers
+}
+
+/// Whether entry `x` has a pass for its fingerprint, directly or through a
+/// covering entry of its own side that has a direct pass.
+pub(crate) fn entry_has_pass(
+    items: &[Item],
+    coverers: &[Vec<usize>],
+    loaded: &Loaded,
+    x: usize,
+) -> bool {
+    let item = &items[x];
+    let Ok(fp) = &item.fp else { return false };
+    loaded.has_pass(&item.name, fp, &|by| {
+        coverers[x].iter().any(|&y| {
+            items[y].fp.as_ref().is_ok_and(|f| f == by)
+                && loaded.has_direct_pass(&items[y].name, by)
+        })
+    })
 }
 
 struct Selection {
@@ -324,25 +392,8 @@ fn select(
 ) -> Result<Selection, String> {
     let n = items.len();
     let smart = !args.all && args.only.is_empty();
-    // Entries that cover entry `x`.
-    let mut coverers: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (y, xs) in covers.iter().enumerate() {
-        for &x in xs {
-            if x != y {
-                coverers[x].push(y);
-            }
-        }
-    }
-    let has_pass = |x: usize| -> bool {
-        let item = &items[x];
-        let Ok(fp) = &item.fp else { return false };
-        loaded.has_pass(&item.name, fp, &|by| {
-            coverers[x].iter().any(|&y| {
-                items[y].fp.as_ref().is_ok_and(|f| f == by)
-                    && loaded.has_direct_pass(&items[y].name, by)
-            })
-        })
-    };
+    let coverers = coverers_of(n, covers);
+    let has_pass = |x: usize| entry_has_pass(items, &coverers, loaded, x);
     let mut cached = vec![false; n];
     let mut selected = vec![false; n];
     if args.all {

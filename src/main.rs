@@ -14,6 +14,7 @@ mod repo;
 mod run;
 #[allow(dead_code)]
 mod scheduler;
+mod status;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
@@ -186,6 +187,10 @@ fn main() -> ExitCode {
                 Err(msg) => fail(&msg),
             }
         }
+        Command::Status { git_ref } => match status::status(&repo, git_ref.as_deref(), cli.json) {
+            Ok(code) => code,
+            Err(msg) => fail(&msg),
+        },
         other => fail(&format!("{}: not implemented yet", other.name())),
     }
 }

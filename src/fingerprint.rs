@@ -139,6 +139,11 @@ fn object_format(root: &Path, source: &Source) -> Result<ObjectFormat, String> {
     }
 }
 
+/// Whether a fingerprint error comes from the `computed` command.
+pub fn is_computed_error(e: &str) -> bool {
+    e.starts_with("computed ")
+}
+
 fn utf8_path(bytes: &[u8]) -> Result<String, String> {
     String::from_utf8(bytes.to_vec()).map_err(|_| {
         format!(
@@ -648,7 +653,14 @@ impl Fingerprinter {
         if let Some(r) = self.computed_cache.get(cmd) {
             return r.clone();
         }
-        let r = self.run_computed(cmd);
+        // Every error of a `computed` command starts with `computed `.
+        let r = self.run_computed(cmd).map_err(|e| {
+            if is_computed_error(&e) {
+                e
+            } else {
+                format!("computed failed: {e}")
+            }
+        });
         self.computed_cache.insert(cmd.to_string(), r.clone());
         r
     }

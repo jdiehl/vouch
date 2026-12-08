@@ -87,14 +87,14 @@ fn unknown_subcommand_exits_2() {
 }
 
 #[test]
-fn status_not_implemented_exits_2() {
+fn unimplemented_command_exits_2() {
     let r = repo(true);
     vouch()
-        .args(["status", "--dir"])
+        .args(["list", "--dir"])
         .arg(r.path())
         .assert()
         .code(2)
-        .stderr("vouch: status: not implemented yet\n");
+        .stderr("vouch: list: not implemented yet\n");
 }
 
 #[test]
