@@ -141,7 +141,15 @@ pub enum HooksCommand {
 impl Command {
     /// `init` and `doctor` work without a vouch.toml.
     pub fn needs_config(&self) -> bool {
-        !matches!(self, Command::Init | Command::Doctor | Command::Hook { .. })
+        !matches!(
+            self,
+            Command::Init
+                | Command::Doctor
+                | Command::Hook { .. }
+                | Command::Hooks {
+                    action: HooksCommand::Uninstall
+                }
+        )
     }
 
     pub fn name(&self) -> &'static str {

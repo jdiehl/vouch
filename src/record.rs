@@ -366,6 +366,151 @@ impl Record {
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         Ok(Some(bytes))
     }
+
+    /// Rewrite `record.jsonl` without the lines whose `ts` is before
+    /// `cutoff_ms` (epoch milliseconds), under the exclusive lock the appends
+    /// take: temp file in the same directory (mode 0600), fsync, rename. A
+    /// line that cannot be read (no parse, unknown `v`, no usable `ts`, an
+    /// unterminated last line) is kept as it is.
+    pub fn prune_older_than(&self, cutoff_ms: i64) -> Result<Pruned, String> {
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Pruned::default()),
+            Err(e) => return Err(format!("cannot inspect {}: {e}", self.dir.display())),
+        }
+        self.verify_trust()?;
+        let path = self.file();
+        let err = |what: &str, p: &Path, e: std::io::Error| format!("{what} {}: {e}", p.display());
+        let lock_path = self.dir.join(LOCK_FILE);
+        let lock = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .map_err(|e| err("cannot open lock", &lock_path, e))?;
+        lock.lock().map_err(|e| err("cannot lock", &lock_path, e))?;
+        // Under the lock no prune is mid-write, so a stale temp file is a
+        // crashed one's.
+        let mut stats = Pruned::default();
+        for stale in self.stale_prune_temps() {
+            // remove_file unlinks a symlink itself and never follows it.
+            if std::fs::remove_file(&stale).is_ok() {
+                stats.stale_removed += 1;
+            }
+        }
+        let mut f = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(stats),
+            Err(e) => return Err(err("cannot read", &path, e)),
+        };
+        self.verify_opened(&lock, &f, RECORD_FILE)?;
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)
+            .map_err(|e| err("cannot read", &path, e))?;
+        drop(f);
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut rest: &[u8] = &bytes;
+        while !rest.is_empty() {
+            let (line, next, terminated) = match rest.iter().position(|b| *b == b'\n') {
+                Some(i) => (&rest[..i], &rest[i + 1..], true),
+                None => (rest, &rest[rest.len()..], false),
+            };
+            // The same parse the readers use: a line they would ignore is not
+            // judged here either.
+            let ts = serde_json::from_slice::<Entry>(line)
+                .ok()
+                .filter(|e| e.v == FORMAT_VERSION)
+                .and_then(|e| crate::events::parse_rfc3339(&e.ts));
+            if terminated && ts.is_some_and(|t| t < cutoff_ms) {
+                stats.dropped += 1;
+            } else {
+                stats.kept += 1;
+                if ts.is_none() {
+                    stats.unreadable_kept += 1;
+                }
+                out.extend_from_slice(&rest[..line.len() + usize::from(terminated)]);
+            }
+            rest = next;
+        }
+        if stats.dropped == 0 {
+            return Ok(stats);
+        }
+        let tmp = self
+            .dir
+            .join(format!("{RECORD_FILE}.prune-{}", std::process::id()));
+        let written = (|| -> std::io::Result<()> {
+            let mut t = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)?;
+            t.write_all(&out)?;
+            t.sync_all()?;
+            std::fs::rename(&tmp, &path)?;
+            File::open(&self.dir)?.sync_all()
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err("cannot rewrite", &path, e));
+        }
+        Ok(stats)
+    }
+
+    /// Temp files a crashed prune left (`record.jsonl.prune-<pid>`): the pid
+    /// is not alive, or the file was last modified over an hour ago. Looks at
+    /// the directory entries themselves, never through a symlink.
+    pub fn stale_prune_temps(&self) -> Vec<PathBuf> {
+        let prefix = format!("{RECORD_FILE}.prune-");
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for e in rd.filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(pid) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
+                continue;
+            };
+            if meta.is_dir() {
+                continue;
+            }
+            let alive = pid.parse::<i32>().is_ok_and(|p| {
+                // SAFETY: signal 0 only checks that the process exists.
+                p > 0
+                    && (unsafe { libc::kill(p, 0) } == 0
+                        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+            });
+            let old = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|d| d > std::time::Duration::from_secs(3600));
+            if !alive || old {
+                found.push(e.path());
+            }
+        }
+        found.sort();
+        found
+    }
+}
+
+/// What `prune_older_than` did with the lines.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Pruned {
+    /// Stale temp files of crashed prunes that were removed.
+    pub stale_removed: usize,
+    pub kept: usize,
+    pub dropped: usize,
+    /// Of the kept lines, those that could not be read and so were not judged.
+    pub unreadable_kept: usize,
 }
 
 /// Why an entry of the record directory cannot be trusted, if it cannot.
@@ -402,7 +547,11 @@ mod acl {
 
     fn present(acl: *mut c_void) -> bool {
         if acl.is_null() {
-            return false;
+            // NULL with ENOENT, ENOTSUP or EOPNOTSUPP (different values on
+            // macOS) is "no ACL"; any other error means the answer is
+            // unknown, which is not trusted.
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            return !matches!(errno, Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP));
         }
         unsafe { acl_free(acl) };
         true
@@ -417,6 +566,25 @@ mod acl {
 
     pub fn on_fd(f: &std::fs::File) -> bool {
         present(unsafe { acl_get_fd_np(f.as_raw_fd(), ACL_TYPE_EXTENDED) })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn with_errno(e: c_int) -> bool {
+            // SAFETY: __error is the thread's errno on macOS.
+            unsafe { *libc::__error() = e };
+            present(std::ptr::null_mut())
+        }
+
+        #[test]
+        fn a_null_acl_with_an_unsupported_errno_is_no_acl() {
+            assert!(!with_errno(libc::ENOENT));
+            assert!(!with_errno(libc::ENOTSUP));
+            assert!(!with_errno(libc::EOPNOTSUPP));
+            assert!(with_errno(libc::EACCES));
+        }
     }
 }
 

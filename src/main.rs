@@ -1,4 +1,5 @@
 mod cli;
+mod doctor;
 // Most of the config API is used by later commands.
 #[allow(dead_code)]
 mod config;
@@ -14,6 +15,7 @@ mod hooks;
 mod init;
 #[allow(dead_code)]
 mod process;
+mod prune;
 #[allow(dead_code)]
 mod record;
 mod repo;
@@ -250,6 +252,14 @@ fn main() -> ExitCode {
             Ok(code) => code,
             Err(msg) => fail(&msg),
         },
+        Command::Hooks {
+            action: HooksCommand::Status,
+        } => done(hooks::status(&repo, cli.json), &fail),
+        Command::Hooks {
+            action: HooksCommand::Uninstall,
+        } => done(hooks::uninstall(&repo, cli.json), &fail),
+        Command::Doctor => done(doctor::doctor(&repo, cli.json), &fail),
+        Command::Prune => done(prune::prune(&repo, cli.json), &fail),
         other => fail(&format!("{}: not implemented yet", other.name())),
     }
 }

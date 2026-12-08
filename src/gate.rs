@@ -128,6 +128,26 @@ fn conclude(
     };
     if !reason.is_empty() {
         eprintln!("vouch: refused: {reason}");
+        // A `git merge --ff-only` or `git pull` that fast-forwards the checked
+        // out branch has already updated the index and the work tree when this
+        // hook refuses the ref. `git reset --merge` would also drop an
+        // unrelated staged change, and after a refused commit it would drop
+        // the user's changes, so the advice is the two-tree read-tree that
+        // keeps them. It is printed only where it was verified: the action
+        // starts with merge or pull (not an autostash) and HEAD is on the
+        // refused branch (a `pull --rebase` with local commits refuses with
+        // HEAD detached, mid-rebase: no advice). The variable only decides
+        // which advice is printed, so a forged value costs nothing.
+        let action = std::env::var("GIT_REFLOG_ACTION").unwrap_or_default();
+        if let (true, Some(new)) = (hook == "reference-transaction", new) {
+            let head = git_text(&ctx.root, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
+            if matches!(action.split(' ').next(), Some("merge" | "pull"))
+                && !action.contains("autostash")
+                && head.trim_end() == git_ref
+            {
+                eprintln!("vouch: undo the files and keep your other changes: git read-tree -m -u {new} HEAD");
+            }
+        }
     }
     // The hook never creates the record directory.
     if ctx.record.dir().is_dir() {

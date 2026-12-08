@@ -315,7 +315,7 @@ pub fn since_cutoff(value: &str, now_ms: i64) -> Result<i64, String> {
     ))
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)

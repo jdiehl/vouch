@@ -958,20 +958,26 @@ impl Drop for DoneMarker {
 
 /// Keep the newest `keep` run folders with a `done` marker; folders without
 /// one are never deleted.
-fn prune_runs(wt_dir: &Path, keep: usize) {
+pub(crate) fn prune_runs(wt_dir: &Path, keep: usize) -> usize {
     let Ok(rd) = std::fs::read_dir(wt_dir) else {
-        return;
+        return 0;
     };
+    // Real directories only: a symlink is never followed.
     let mut done: Vec<PathBuf> = rd
         .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.path())
         .filter(|p| p.join("done").is_file())
         .collect();
     done.sort();
     let excess = done.len().saturating_sub(keep);
+    let mut removed = 0;
     for p in done.into_iter().take(excess) {
-        let _ = std::fs::remove_dir_all(p);
+        if std::fs::remove_dir_all(p).is_ok() {
+            removed += 1;
+        }
     }
+    removed
 }
 
 /// Everything `run` and `plan` need to decide what runs: the one selection.

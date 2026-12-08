@@ -87,17 +87,6 @@ fn unknown_subcommand_exits_2() {
 }
 
 #[test]
-fn unimplemented_command_exits_2() {
-    let r = repo(true);
-    vouch()
-        .args(["prune", "--dir"])
-        .arg(r.path())
-        .assert()
-        .code(2)
-        .stderr("vouch: prune: not implemented yet\n");
-}
-
-#[test]
 fn help_and_version_exit_0() {
     vouch().arg("--help").assert().success();
     vouch().arg("--version").assert().success();
@@ -204,8 +193,8 @@ fn init_and_doctor_need_no_config_but_a_repo() {
         .args(["doctor", "--dir"])
         .arg(r.path())
         .assert()
-        .code(2)
-        .stderr("vouch: doctor: not implemented yet\n");
+        .code(1)
+        .stdout(predicate::str::contains("hook is missing"));
     vouch()
         .args(["init", "--dir"])
         .arg(r.path())

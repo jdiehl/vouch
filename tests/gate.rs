@@ -42,9 +42,70 @@ fn an_unpassed_commit_is_refused_with_the_first_commit_and_the_remedy() {
     );
     assert!(e.contains("git reset --soft main"), "{e}");
     assert!(e.contains("vouch run"), "{e}");
+    // Not a merge: no advice to reset.
+    assert!(!e.contains("git reset --merge"), "{e}");
     assert_eq!(main_at(d), before);
     let ev = out(&vouch(d, &["events"]));
     assert!(ev.contains("decision=refused"), "{ev}");
+}
+
+#[test]
+fn a_refused_merge_says_how_to_undo_the_files_but_a_refused_commit_does_not() {
+    let t = setup();
+    let d = t.path();
+    let c = branch_commit(d, "feat", "two", false);
+    // An unrelated staged change that `git reset --merge` would throw away.
+    write(d, "docs/d.md", "staged");
+    git(d, &["add", "docs/d.md"]);
+    let o = git_try(d, &["merge", "--ff-only", "feat"]);
+    assert!(!o.status.success());
+    let e = err(&o);
+    assert!(!e.contains("git reset --merge"), "{e}");
+    let line = e
+        .lines()
+        .find(|l| l.contains("git read-tree -m -u"))
+        .unwrap_or_else(|| panic!("no undo advice: {e}"));
+    assert!(
+        line.ends_with(&format!("git read-tree -m -u {c} HEAD")),
+        "{e}"
+    );
+    // Run the printed command: a.txt is back, the unrelated change stays.
+    git(d, &["read-tree", "-m", "-u", &c, "HEAD"]);
+    assert_eq!(std::fs::read_to_string(d.join("src/a.txt")).unwrap(), "one");
+    assert_eq!(
+        std::fs::read_to_string(d.join("docs/d.md")).unwrap(),
+        "staged"
+    );
+    assert_eq!(git(d, &["diff", "--cached", "--name-only"]), "docs/d.md");
+    git(d, &["reset", "-q", "--hard"]);
+
+    write(d, "src/a.txt", "three");
+    let o = git_try(d, &["commit", "-q", "--no-verify", "-am", "three"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("vouch: refused:"), "{}", err(&o));
+    assert!(!err(&o).contains("undo the files"), "{}", err(&o));
+}
+
+#[test]
+fn a_refused_pull_rebase_with_local_commits_gives_no_undo_advice() {
+    let t = setup();
+    let d = t.path();
+    let up = tempfile::tempdir().unwrap();
+    git(up.path(), &["init", "-q", "--bare"]);
+    branch_commit(d, "feat", "two", false);
+    git(d, &["push", "-q", up.path().to_str().unwrap(), "feat"]);
+    // A passed local commit on main makes the rebase a real one.
+    write(d, "docs/d.md", "local");
+    assert_eq!(code(&vouch(d, &["run"])), 0);
+    git(d, &["commit", "-q", "-am", "local"]);
+    let o = git_try(
+        d,
+        &["pull", "--rebase", up.path().to_str().unwrap(), "feat"],
+    );
+    assert!(!o.status.success());
+    assert!(err(&o).contains("vouch: refused:"), "{}", err(&o));
+    assert!(!err(&o).contains("undo the files"), "{}", err(&o));
+    let _ = git_try(d, &["rebase", "--abort"]);
 }
 
 // Requirement: RF-GATE-1
