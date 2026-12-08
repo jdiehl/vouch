@@ -45,5 +45,6 @@ inputs = ["src/**", "tests/**", "benches/**", "examples/**"]
 
 [check.test]
 run = "cargo test -q"
-# The acceptance test of the deny rule reads the spec.
-inputs = ["src/**", "tests/**", "benches/**", "examples/**", "docs/specs/vouch.md"]
+# The acceptance test of the deny rule reads the spec; the example config
+# tests read fixtures/.
+inputs = ["src/**", "tests/**", "benches/**", "examples/**", "docs/specs/vouch.md", "fixtures/**"]

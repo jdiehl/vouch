@@ -68,7 +68,7 @@ Docs stay light in this project: one spec file, no area specs, no separate miles
 ### M3 — the example as proof
 | ID | Increment | After |
 |---|---|---|
-| I-15 | Translate `example/scripts/check`'s `steps_for` into `vouch.toml` for the example, including computed inputs for script tests (grep of test scripts that name a script) and `e2e-extended` as `manual` | M2 |
+| I-15 | Translate `example/scripts/check`'s `steps_for` into `vouch.toml` for the example, including computed inputs for script tests (grep of test scripts that name a script) and `e2e-extended` as `manual` — done (`fixtures/example/vouch.toml`) | M2 |
 | I-16 | Shadow comparison: a script that, for a list of example commits/diffs, compares `scripts/check --plan` with `vouch plan` and lists every difference; differences explained or fixed | I-15 |
 | I-17 | Real run on a clone of the example: full run outside the sandbox (incl. `e2e` with Chromium), then a web-only change reruns only web checks; gate installed on the clone and scenario 9 repeated there | I-15 |
 | I-18 | M3 acceptance: measured times (bash full run vs. vouch cold vs. vouch warm), README with install and the knowledge-fabric adoption steps | all above |

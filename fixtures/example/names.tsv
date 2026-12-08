@@ -1,0 +1,27 @@
+# test<TAB>paths: the scripts and hooks of paths.tsv that the example's
+# scripts/test-* name (the grep of `users` in scripts/check).
+# Written by `gen.py --snapshot`; tests/example_config.rs builds its test scripts from it.
+test-_sized-go-test	scripts/check-performance
+test-bench	
+test-build-image	scripts/_env.sh scripts/build-linux scripts/version
+test-build-zip	scripts/_env.sh scripts/version
+test-call-mcp	
+test-check-docs	
+test-check-file	scripts/_env.sh scripts/check-suppressions
+test-check-migrations	
+test-check-performance	scripts/_e2e scripts/_env.sh scripts/_sized-go-test scripts/check
+test-check-suppressions	
+test-clean-worktrees	scripts/_env.sh
+test-compare-screens	scripts/_env.sh
+test-coverage	scripts/_e2e scripts/_env.sh scripts/check
+test-gate	scripts/_e2e scripts/_env.sh scripts/_events.sh scripts/_log.sh scripts/_seed.sh scripts/_sized-go-test scripts/_test-lib.sh scripts/check scripts/check-docs scripts/check-file scripts/check-log scripts/check-migrations scripts/check-performance scripts/check-suppressions scripts/guard-agent-edit scripts/proto scripts/record-event scripts/report-branch scripts/ruleguard/rules.go
+test-go-checks	scripts/check scripts/check-file scripts/ruleguard/rules.go
+test-guard-agent-edit	
+test-hooks	scripts/check scripts/check-docs scripts/check-file scripts/check-log scripts/test-gate
+test-record-event	scripts/_events.sh scripts/report-phases
+test-release	scripts/_env.sh scripts/build-image scripts/version
+test-report-branch	.githooks/pre-commit scripts/_env.sh scripts/_log.sh scripts/check scripts/check-docs scripts/check-log scripts/check-performance
+test-report-phases	
+test-report-usage	
+test-version	
+test-web-lint	scripts/_env.sh

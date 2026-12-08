@@ -1,0 +1,231 @@
+# path<TAB>steps: what `scripts/check --steps-for <path>` of the example chooses,
+# plus `arch` when go-test is chosen (go-test covers it in vouch.toml).
+# Written by `gen.py --snapshot`; tests/example_config.rs holds vouch.toml to it.
+.claude/commands/x.md	arch docs
+.claude/hooks/a.sh	arch docs test-hooks
+.claude/settings.json	arch docs test-hooks
+.githooks/pre-commit	arch docs test-gate test-report-branch
+.githooks/pre-push	arch docs test-gate
+.githooks/reference-transaction	arch docs test-gate
+.gitignore	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+.gitlab-ci.yml	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-release test-web-lint tidy tsc vitest
+.golangci.yml	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+CLAUDE.md	arch docs
+EXAMPLE.md	arch docs
+LICENSE	arch docs test-build-zip
+Makefile	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+NOTICE.md	arch docs
+README.md	arch docs
+api/openapi.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions tidy tsc vitest
+cmd/kf/main.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+cmd/kf/other.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+cmd/kf/sub/deep.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+cmd/main.go	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+deploy/Caddyfile	arch client docs e2e go-lint go-test migrations openapi sized-tests test-build-zip tidy
+deploy/Dockerfile	arch client docs e2e go-lint go-test migrations openapi sized-tests test-build-image test-build-zip tidy
+deploy/README.md	arch docs
+deploy/compose.yml	arch client docs e2e go-lint go-test migrations openapi sized-tests test-build-zip tidy
+deploy/example/x.env	arch client docs e2e go-lint go-test migrations openapi sized-tests test-build-zip tidy
+docs/a.md	arch docs
+docs/decisions/0001-single-go-binary-with-embedded-web-ui.md	arch docs
+docs/design/code-rules.md	arch docs
+docs/gen.go	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+docs/plan/M1.md	arch docs
+docs/plan/tech-debt.md	arch docs
+docs/specs/architecture.md	arch docs
+docs/specs/product.md	arch docs
+docs/sub/b.md	arch docs
+docs/x.txt	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+fixtures/other.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+fixtures/seed/a.zip	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+fixtures/seed/b.json	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+fixtures/seed/c.txt	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+go.mod	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+go.sum	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+internal/a.go	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+internal/a/b/testdata/z.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions tidy tsc vitest
+internal/access/access.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/access/access_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/api/api.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/architecture/architecture_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/architecture/citations_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/architecture/css_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/architecture/docs_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests test-report-branch tidy
+internal/architecture/requirements_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests test-report-branch tidy
+internal/architecture/rows_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/architecture/sizes_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/architecture/testdata/verb-first-baseline.txt	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions tidy tsc vitest
+internal/architecture/testdata/verbs.txt	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions tidy tsc vitest
+internal/architecture/testdata/x.go	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions tidy tsc vitest
+internal/architecture/tracked_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/architecture/verbs_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/architecture/words_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/core/core.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/durable/durable.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/durable/durable_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/foo/testdata/deep/y.txt	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions tidy tsc vitest
+internal/items/items.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/items/items_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/mcpserver/sub/x.go	arch client docs e2e go-lint go-test migrations openapi sized-tests test-call-mcp tidy
+internal/mcpserver/tools.go	arch client docs e2e go-lint go-test migrations openapi sized-tests test-call-mcp tidy
+internal/mcpserver/tools_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/server/access_contract_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests test-report-branch tidy
+internal/server/answers_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests test-report-branch tidy
+internal/server/contract_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests test-report-branch tidy
+internal/server/notes_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/server/paging_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests test-report-branch tidy
+internal/server/server.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/server/testdata/x.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions tidy tsc vitest
+internal/store/migrations/20261201120000_notes.sql	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/store/migrations/20261202120000_notes_title.sql	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/store/migrations/20270101000000_x.sql	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/store/other.sql	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+internal/store/store.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/store/store_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/testdata/deep/w.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+internal/testdata/x.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+internal/ui/dist/.gitkeep	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/ui/ui.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/version/VERSION	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-version test-web-lint tidy tsc vitest
+internal/version/version.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+internal/version/version_test.go	arch client docs e2e go-lint go-test migrations openapi sized-tests tidy
+main.go	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+other/x.txt	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+scripts/README.md	arch docs
+scripts/_dir/sub/y.sh	arch docs test-_sized-go-test test-bench test-build-image test-build-zip test-call-mcp test-check-docs test-check-file test-check-migrations test-check-performance test-check-suppressions test-clean-worktrees test-compare-screens test-coverage test-gate test-go-checks test-guard-agent-edit test-hooks test-record-event test-release test-report-branch test-report-phases test-report-usage test-version test-web-lint
+scripts/_dir/x.sh	arch docs test-_sized-go-test test-bench test-build-image test-build-zip test-call-mcp test-check-docs test-check-file test-check-migrations test-check-performance test-check-suppressions test-clean-worktrees test-compare-screens test-coverage test-gate test-go-checks test-guard-agent-edit test-hooks test-record-event test-release test-report-branch test-report-phases test-report-usage test-version test-web-lint
+scripts/_dir/z.txt	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-_sized-go-test test-bench test-build-image test-build-zip test-call-mcp test-check-docs test-check-file test-check-migrations test-check-performance test-check-suppressions test-clean-worktrees test-compare-screens test-coverage test-gate test-go-checks test-guard-agent-edit test-hooks test-record-event test-release test-report-branch test-report-phases test-report-usage test-version test-web-lint tidy tsc vitest
+scripts/_e2e	arch docs e2e test-check-performance test-coverage test-gate
+scripts/_env.sh	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-_sized-go-test test-bench test-build-image test-build-zip test-call-mcp test-check-docs test-check-file test-check-migrations test-check-performance test-check-suppressions test-clean-worktrees test-compare-screens test-coverage test-gate test-go-checks test-guard-agent-edit test-hooks test-record-event test-release test-report-branch test-report-phases test-report-usage test-version test-web-lint tidy tsc vitest
+scripts/_events.sh	arch docs test-_sized-go-test test-bench test-build-image test-build-zip test-call-mcp test-check-docs test-check-file test-check-migrations test-check-performance test-check-suppressions test-clean-worktrees test-compare-screens test-coverage test-gate test-go-checks test-guard-agent-edit test-hooks test-record-event test-release test-report-branch test-report-phases test-report-usage test-version test-web-lint
+scripts/_log.sh	arch docs test-_sized-go-test test-bench test-build-image test-build-zip test-call-mcp test-check-docs test-check-file test-check-migrations test-check-performance test-check-suppressions test-clean-worktrees test-compare-screens test-coverage test-gate test-go-checks test-guard-agent-edit test-hooks test-record-event test-release test-report-branch test-report-phases test-report-usage test-version test-web-lint
+scripts/_new.sh	arch docs test-_sized-go-test test-bench test-build-image test-build-zip test-call-mcp test-check-docs test-check-file test-check-migrations test-check-performance test-check-suppressions test-clean-worktrees test-compare-screens test-coverage test-gate test-go-checks test-guard-agent-edit test-hooks test-record-event test-release test-report-branch test-report-phases test-report-usage test-version test-web-lint
+scripts/_seed.sh	arch docs e2e test-gate
+scripts/_sized-go-test	arch docs sized-tests test-_sized-go-test test-check-performance test-gate
+scripts/_test-lib.sh	arch docs test-_sized-go-test test-bench test-build-image test-build-zip test-call-mcp test-check-docs test-check-file test-check-migrations test-check-performance test-check-suppressions test-clean-worktrees test-compare-screens test-coverage test-gate test-go-checks test-guard-agent-edit test-hooks test-record-event test-release test-report-branch test-report-phases test-report-usage test-version test-web-lint
+scripts/bench	arch docs test-bench
+scripts/build-image	arch docs test-build-image test-release
+scripts/build-linux	arch docs test-build-image
+scripts/build-zip	arch docs test-build-zip
+scripts/call-mcp	arch docs test-call-mcp
+scripts/check	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-_sized-go-test test-bench test-build-image test-build-zip test-call-mcp test-check-docs test-check-file test-check-migrations test-check-performance test-check-suppressions test-clean-worktrees test-compare-screens test-coverage test-gate test-go-checks test-guard-agent-edit test-hooks test-record-event test-release test-report-branch test-report-phases test-report-usage test-version test-web-lint tidy tsc vitest
+scripts/check-docs	arch docs test-check-docs test-gate test-hooks test-report-branch
+scripts/check-file	arch docs test-check-file test-gate test-go-checks test-hooks
+scripts/check-log	arch docs test-gate test-hooks test-report-branch
+scripts/check-migrations	arch docs migrations test-check-migrations test-gate
+scripts/check-performance	arch docs sized-tests test-_sized-go-test test-check-performance test-gate test-report-branch
+scripts/check-suppressions	arch docs suppressions test-check-file test-check-suppressions test-gate
+scripts/clean-worktrees	arch docs test-clean-worktrees
+scripts/compare-screens	arch docs test-compare-screens
+scripts/coverage	arch docs test-coverage
+scripts/gen.go	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+scripts/guard-agent-edit	arch docs test-gate test-guard-agent-edit
+scripts/new-tool	arch docs
+scripts/proto	arch docs test-gate
+scripts/record-event	arch docs test-gate test-record-event
+scripts/release	arch docs test-release
+scripts/report-branch	arch docs test-gate test-report-branch
+scripts/report-phases	arch docs test-record-event test-report-phases
+scripts/report-usage	arch docs test-report-usage
+scripts/ruleguard/other.txt	arch docs go-lint test-go-checks
+scripts/ruleguard/rules.go	arch docs go-lint test-go-checks
+scripts/sub/x	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-_sized-go-test test-bench test-build-image test-build-zip test-call-mcp test-check-docs test-check-file test-check-migrations test-check-performance test-check-suppressions test-clean-worktrees test-compare-screens test-coverage test-gate test-go-checks test-guard-agent-edit test-hooks test-record-event test-release test-report-branch test-report-phases test-report-usage test-version test-web-lint tidy tsc vitest
+scripts/test-_sized-go-test	arch docs test-_sized-go-test test-gate
+scripts/test-bench	arch docs test-bench test-gate
+scripts/test-build-image	arch docs test-build-image test-gate
+scripts/test-build-zip	arch docs test-build-zip test-gate
+scripts/test-call-mcp	arch docs test-call-mcp test-gate
+scripts/test-check-docs	arch docs test-check-docs test-gate
+scripts/test-check-file	arch docs test-check-file test-gate
+scripts/test-check-migrations	arch docs test-check-migrations test-gate
+scripts/test-check-performance	arch docs test-check-performance test-gate
+scripts/test-check-suppressions	arch docs test-check-suppressions test-gate
+scripts/test-clean-worktrees	arch docs test-clean-worktrees test-gate
+scripts/test-compare-screens	arch docs test-compare-screens test-gate
+scripts/test-coverage	arch docs test-coverage test-gate
+scripts/test-gate	arch docs test-gate test-hooks
+scripts/test-go-checks	arch docs test-gate test-go-checks
+scripts/test-guard-agent-edit	arch docs test-gate test-guard-agent-edit
+scripts/test-hooks	arch docs test-gate test-hooks
+scripts/test-new	arch docs test-gate
+scripts/test-record-event	arch docs test-gate test-record-event
+scripts/test-release	arch docs test-gate test-release
+scripts/test-report-branch	arch docs test-gate test-report-branch
+scripts/test-report-phases	arch docs test-gate test-report-phases
+scripts/test-report-usage	arch docs test-gate test-report-usage
+scripts/test-version	arch docs test-gate test-version
+scripts/test-web-lint	arch docs test-gate test-web-lint
+scripts/version	arch docs test-build-image test-build-zip test-release test-version
+skills/a/SKILL.md	arch docs test-build-zip
+skills/x.txt	arch docs test-build-zip
+tools/gen.go	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+vouch.toml	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/README.md	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/biome.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/e2e/new.ts	arch biome client docs e2e knip suppressions tsc vitest
+web/e2e/notes.e2e.ts	arch biome client docs e2e knip suppressions tsc vitest
+web/e2e/results-reporter.ts	arch biome client docs e2e knip suppressions tsc vitest
+web/e2e/support.ts	arch biome client docs e2e knip suppressions tsc vitest
+web/e2e/x.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/gen.go	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/index.html	arch biome client docs e2e knip suppressions tsc vitest
+web/knip.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/cache-in-queries.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/e2e-clock-wait.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/e2e-no-sleep.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/e2e-shared.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/empty-in-empty-state.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/filled-in-head-and-dialog.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/find-in-find-field.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/head-and-row-controls.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/id-chars-in-ids.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/ix-no-disabled.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/label-in-form-field.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/list-reads-in-queries.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/menu-in-head-or-row.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/more-in-one-button.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/no-dead-end-texts.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/no-index-cast.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/no-member-requests.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/notice-in-one-component.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/phone-width-in-ui.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/router-state-in-routes.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/routes-in-one-file.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/screen-no-css.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/screen-no-dropdown.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/screen-no-html.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/screen-no-styling.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/time-in-one-module.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/time-no-day-count.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/toast-in-feedback.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/lint/try-again-in-failed-read.grit	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/orval.config.ts	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/package.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/playwright.config.ts	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/pnpm-lock.yaml	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/pnpm-workspace.yaml	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/public/x.png	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/src/api/client.ts	arch biome client docs e2e knip suppressions tsc vitest
+web/src/api/generated.ts	arch biome client docs e2e knip suppressions tsc vitest
+web/src/app/NotesPage.tsx	arch biome client docs e2e knip suppressions tsc vitest
+web/src/app/data/queries.test.ts	arch biome client docs e2e knip suppressions tsc vitest
+web/src/app/data/queries.ts	arch biome client docs e2e knip suppressions tsc vitest
+web/src/deep/new.tsx	arch biome client docs e2e knip suppressions tsc vitest
+web/src/main.tsx	arch biome client docs e2e knip suppressions tsc vitest
+web/src/new.ts	arch biome client docs e2e knip suppressions tsc vitest
+web/src/ui/Count.tsx	arch biome client docs e2e knip suppressions tsc vitest
+web/src/ui/NoteForm.css	arch biome client docs e2e knip suppressions tsc vitest
+web/src/ui/NoteForm.tsx	arch biome client docs e2e knip suppressions tsc vitest
+web/src/ui/NoteList.css	arch biome client docs e2e knip suppressions tsc vitest
+web/src/ui/NoteList.tsx	arch biome client docs e2e knip suppressions tsc vitest
+web/src/ui/Page.css	arch biome client docs e2e knip suppressions tsc vitest
+web/src/ui/Page.tsx	arch biome client docs e2e knip suppressions tsc vitest
+web/src/ui/countNotes.test.ts	arch biome client docs e2e knip suppressions tsc vitest
+web/src/ui/countNotes.ts	arch biome client docs e2e knip suppressions tsc vitest
+web/src/ui/tokens.css	arch biome client docs e2e knip suppressions tsc vitest
+web/src/x.css	arch biome client docs e2e knip suppressions tsc vitest
+web/src/x.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/src/x.svg	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/tsconfig.e2e.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/tsconfig.json	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
+web/vite.config.ts	arch biome client docs e2e go-lint go-test knip migrations openapi sized-tests suppressions test-check-docs test-check-file test-check-migrations test-check-suppressions test-compare-screens test-gate test-go-checks test-hooks test-web-lint tidy tsc vitest
