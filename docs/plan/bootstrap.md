@@ -62,7 +62,7 @@ Docs stay light in this project: one spec file, no area specs, no separate miles
 | I-11b | `hooks status`/`uninstall`, `vouch doctor`, `vouch prune` — done | I-10 |
 | I-12 | Port the relevant cases of `example/scripts/test-gate` to Rust hook tests driving real `git` — done | I-10 |
 | I-13 | Record trust: documented deny rule; refuse a record it cannot trust, if feasible — done | I-10 |
-| I-14 | M2 acceptance: scenarios 2, 3, 6, 9, 10; then **vouch gates its own repo** (a `vouch.toml` with fmt/clippy/test) and replaces the interim cargo merge rule | all above |
+| I-14 | M2 acceptance: scenarios 2, 3, 6, 9, 10; then **vouch gates its own repo** (a `vouch.toml` with fmt/clippy/test) and replaces the interim cargo merge rule — done | all above |
 
 ### M3 — the example as proof
 | ID | Increment | After |

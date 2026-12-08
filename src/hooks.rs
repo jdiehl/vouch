@@ -136,7 +136,7 @@ fn write_hook(path: &Path, text: &str) -> Result<(), String> {
 pub fn install(repo: &Repo, json: bool) -> Result<ExitCode, String> {
     let root = &repo.root;
     let cfg = config::load_for(repo)?;
-    let branch = run::normalize_branch(root, &cfg.gate.branch)?;
+    let branch = run::normalize_branch(root, &cfg.gate.branch, "[gate] branch")?;
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .map_err(|e| format!("cannot find the vouch binary: {e}"))?;
@@ -387,7 +387,7 @@ pub fn branch_state(root: &Path) -> Result<(String, Option<String>), String> {
             return Ok((msg.clone(), Some(msg)));
         }
     };
-    let gate = match run::normalize_branch(root, &cfg.gate.branch) {
+    let gate = match run::normalize_branch(root, &cfg.gate.branch, "[gate] branch") {
         Ok(g) => g,
         Err(e) => {
             let msg = format!(

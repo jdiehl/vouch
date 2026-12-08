@@ -1,5 +1,4 @@
 example/
 target/
-.vouch-interim/
 .claude/settings.local.json
 .claude/worktrees/

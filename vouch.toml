@@ -1,0 +1,49 @@
+# vouch gates its own repository with these checks.
+
+[global]
+# Everything that changes how any check builds or lints.
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "build.rs",
+  "rust-toolchain",
+  "rust-toolchain.toml",
+  ".cargo/**",
+  "rustfmt.toml",
+  ".rustfmt.toml",
+  "clippy.toml",
+  ".clippy.toml",
+]
+
+# A toolchain update invalidates earlier passes.
+[versions]
+rustc = "rustc -V"
+clippy = "cargo clippy -V"
+fmt = "cargo fmt --version"
+
+[gate]
+branch = "main"
+# Commits that touch only these paths may be made directly on main, provided
+# every check has still passed for the resulting tree.
+direct_paths = [
+  "docs/**",
+  "README.md",
+  "CLAUDE.md",
+  "LICENSE",
+  ".gitignore",
+  ".claude/**",
+  "scripts/**",
+]
+
+[check.fmt]
+run = "cargo fmt --check"
+inputs = ["src/**", "tests/**", "benches/**", "examples/**"]
+
+[check.clippy]
+run = "cargo clippy --all-targets -q -- -D warnings"
+inputs = ["src/**", "tests/**", "benches/**", "examples/**"]
+
+[check.test]
+run = "cargo test -q"
+# The acceptance test of the deny rule reads the spec.
+inputs = ["src/**", "tests/**", "benches/**", "examples/**", "docs/specs/vouch.md"]

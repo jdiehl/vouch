@@ -41,7 +41,7 @@ You work in one git worktree of this repository and nowhere else. A hook blocks 
 - In both cases use the absolute path of the worktree, written `<worktree>` in this file:
   - files: absolute paths under `<worktree>`, in Read, Edit, Write and `grep`;
   - git: `git -C <worktree> …`;
-  - checks: `scripts/check --dir <worktree>` (`--dir` always last);
+  - checks: `scripts/check --dir <worktree>` (runs vouch; `--dir` always last);
   - project scripts: `<worktree>/scripts/<name>`; each works on the tree it lies in;
   - cargo: `cargo <command> --manifest-path <worktree>/Cargo.toml …`.
 - One agent at a time works in a worktree. If `git -C <worktree> status --short` shows changes you did not make and your brief does not explain, stop and report.
@@ -77,7 +77,7 @@ On a sandbox denial or a permission block, stop that line of work and hand back.
 ## Report
 Short: what the orchestrator needs to merge or decide, no narrative. Done means real output.
 1. Files changed, one line each.
-2. Evidence: the unedited output of `<worktree>/scripts/report-branch`, plus the command output your brief asks for.
+2. Evidence: the unedited output of `<worktree>/scripts/report-branch` (commits, diffstat, `vouch status`), plus the command output your brief asks for.
 3. Decisions taken; open questions.
 4. Sandbox and permission friction: exact command, error, path/host/service and what would unblock it, or "None".
 5. Non-functional requirements (`RN-…`) your change touches, and for each how the change meets it, or "None". The reviewer gets this item.

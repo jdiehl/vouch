@@ -77,7 +77,7 @@ fn hook_env(with_index: bool) -> Result<(PathBuf, PathBuf), String> {
 fn context(with_index: bool) -> Result<Ctx, String> {
     let (root, git_dir) = hook_env(with_index)?;
     let raw = record::protected_branch(&root)?;
-    let branch = run::normalize_branch(&root, &raw)?;
+    let branch = run::normalize_branch(&root, &raw, "vouch.branch")?;
     // The record is seen through the GIT_DIR git gave the hook. Its trust
     // checks (owner, mode, symlink) live in `Record::verify_trust`, which
     // `read` calls.
@@ -146,6 +146,17 @@ fn conclude(
                 && head.trim_end() == git_ref
             {
                 eprintln!("vouch: undo the files and keep your other changes: git read-tree -m -u {new} HEAD");
+                // A refused merge that made a merge commit leaves MERGE_HEAD,
+                // which would turn the next commit into a merge. `--quit`
+                // drops only that state; `--abort` would reset the tree.
+                let merge_head = git_text(&ctx.root, &["rev-parse", "--git-path", "MERGE_HEAD"])
+                    .map(|p| ctx.root.join(p.trim_end()))
+                    .unwrap_or_default();
+                if merge_head.is_file() {
+                    eprintln!(
+                        "vouch: end the merge so the next commit is not one: git merge --quit"
+                    );
+                }
             }
         }
     }

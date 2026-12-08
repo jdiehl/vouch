@@ -34,7 +34,7 @@ You do the task in your brief and return evidence. No user is available.
 
 ## Finish
 - If you changed files: commit on the worktree's branch (`git -C <worktree> add …`, `git -C <worktree> commit …`), report "ready to merge" and stop. Never push.
-- Do not merge `main`: a `merger` agent does the merge turn in the same worktree, unless your brief gives it to you. Then: commit everything, `git -C <worktree> merge main`, `git -C <worktree> reset --soft main` typed exactly so, one commit, `scripts/check --dir <worktree>` until `<worktree>/scripts/check-log HEAD` exits 0, report "ready to land".
+- Do not merge `main`: a `merger` agent does the merge turn in the same worktree, unless your brief gives it to you. Then: commit everything, `git -C <worktree> merge main`, `git -C <worktree> reset --soft main` typed exactly so, one commit, `scripts/check --dir <worktree>` until it passes and `<worktree>/scripts/check-log HEAD` exits 0, report "ready to land".
 - Name the worktree's path and its branch in your report: the next agent of the increment gets them.
 
 ## Your worktree
@@ -44,7 +44,7 @@ You work in one git worktree of this repository and nowhere else. A hook blocks 
 - In both cases use the absolute path of the worktree, written `<worktree>` in this file:
   - files: absolute paths under `<worktree>`, in Read, Edit, Write and `grep`;
   - git: `git -C <worktree> …`;
-  - checks: `scripts/check --dir <worktree>` (`--dir` always last);
+  - checks: `scripts/check --dir <worktree>` (runs vouch; `--dir` always last);
   - project scripts: `<worktree>/scripts/<name>`; each works on the tree it lies in;
   - cargo: `cargo <command> --manifest-path <worktree>/Cargo.toml …`.
 - One agent at a time works in a worktree. If `git -C <worktree> status --short` shows changes you did not make and your brief does not explain, stop and report.
@@ -59,8 +59,8 @@ Every request re-reads everything you have read so far, so each read is paid for
 - Use `cargo test -q` and run single tests by name while you work.
 
 ## Running checks
-- The steps are `fmt`, `clippy` (all targets, warnings are errors) and `test`. Run the ones your change can break: `scripts/check --only <step>... --dir <worktree>`. Give their output as evidence. `cargo fmt --manifest-path <worktree>/Cargo.toml --all` fixes formatting.
-- The full check, `scripts/check --dir <worktree>` without `--only`, runs once per increment, at the merge turn. It records the tree only when the tree is clean.
+- The checks are `fmt`, `clippy` (all targets, warnings are errors) and `test`. Run the ones your change can break: `scripts/check --only <check>... --dir <worktree>`. Give their output as evidence. `cargo fmt --manifest-path <worktree>/Cargo.toml --all` fixes formatting.
+- The full run, `scripts/check --dir <worktree>` without `--only`, runs once per increment, at the merge turn. A pass is recorded for the tree's content, so it counts for the committed tree too.
 - Type it exactly so: `scripts/check` with no path in front, alone in its Bash call, `--dir <worktree>` last, no chaining, no piping.
 - Never use `--no-verify`. If a check is wrong, say so in the report.
 - Wait for a check in the foreground with the longest timeout, or in the background until its completion notice. No watcher loops (`until … sleep`).
@@ -87,7 +87,7 @@ On a sandbox denial or a permission block, stop that line of work and hand back.
 ## Report
 Short: what the orchestrator needs to merge or decide, no narrative. Done means real output.
 1. Files changed, one line each.
-2. Evidence: the unedited output of `<worktree>/scripts/report-branch`, plus the command output your brief asks for.
+2. Evidence: the unedited output of `<worktree>/scripts/report-branch` (commits, diffstat, `vouch status`), plus the command output your brief asks for.
 3. Decisions taken; open questions.
 4. Sandbox and permission friction: exact command, error, path/host/service and what would unblock it, or "None".
 5. Non-functional requirements (`RN-…`) your change touches, and for each how the change meets it, or "None". The reviewer gets this item.

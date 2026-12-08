@@ -142,6 +142,54 @@ fn a_merge_commit_is_refused() {
     assert_eq!(main_at(d), before);
 }
 
+#[test]
+fn a_refused_merge_commit_says_to_quit_the_merge_but_a_fast_forward_to_one_does_not() {
+    let t = setup();
+    let d = t.path();
+    branch_commit(d, "feat", "two", true);
+    let o = git_try(d, &["merge", "--no-ff", "-m", "m", "feat"]);
+    assert!(!o.status.success());
+    // The premise: the refused merge left MERGE_HEAD behind.
+    assert!(d.join(".git/MERGE_HEAD").exists());
+    assert!(err(&o).contains("git merge --quit"), "{}", err(&o));
+    assert!(!err(&o).contains("merge --abort"), "{}", err(&o));
+    // The printed command ends the merge state.
+    let o = git_try(d, &["merge", "--quit"]);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!d.join(".git/MERGE_HEAD").exists());
+    git(d, &["reset", "-q", "--hard", "main"]);
+
+    // A fast-forward to a tip that is itself a merge commit leaves no
+    // MERGE_HEAD, so nothing is advised.
+    branch_commit(d, "mfeat", "three", false);
+    git(d, &["checkout", "-q", "-b", "other", "main"]);
+    write(d, "src/b.txt", "other");
+    git(d, &["add", "src/b.txt"]);
+    git(d, &["commit", "-q", "-m", "other"]);
+    git(d, &["checkout", "-q", "mfeat"]);
+    git(d, &["merge", "-q", "--no-ff", "-m", "tip", "other"]);
+    git(d, &["checkout", "-q", "main"]);
+    let o = git_try(d, &["merge", "--ff-only", "mfeat"]);
+    assert!(!o.status.success());
+    assert!(!d.join(".git/MERGE_HEAD").exists());
+    assert!(!err(&o).contains("git merge --"), "{}", err(&o));
+}
+
+#[test]
+fn an_invalid_gate_branch_names_the_gate_setting() {
+    let t = bare_start();
+    let d = t.path();
+    write(
+        d,
+        "vouch.toml",
+        "[gate]\nbranch = \"a..b\"\n[check.t]\nrun = \"true\"\ninputs = [\"src/**\"]\n",
+    );
+    git(d, &["commit", "-q", "-am", "bad branch"]);
+    let o = vouch(d, &["hooks", "install"]);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert!(err(&o).contains("invalid [gate] branch"), "{}", err(&o));
+}
+
 // Requirement: RF-GATE-1
 #[test]
 fn a_non_fast_forward_is_refused() {

@@ -14,9 +14,9 @@ Brief: `docs/brief.md`. Build plan, decisions taken with the user and the comman
 - Show evidence (output), not claims. When corrected, propose a check that prevents the repeat.
 - Docs stay light: one spec (`docs/specs/vouch.md`), `docs/plan/bootstrap.md` as the only plan file (increments marked done in its tables), decision records only for major decisions, tech debt only when critical (wrong pass, gate bypass, lost or corrupt record).
 
-## Checks (interim until vouch gates itself at the end of M2)
-- `scripts/check [--list] [--only <step>...] [--dir <worktree>]`: `fmt`, `clippy` (warnings are errors), `test`. `--dir` is always last. A full pass of a clean tree is recorded in `.vouch-interim/passed`; `scripts/check-log [<ref>]` reads it; `scripts/report-branch` is the merge report.
-- No git hooks gate `main` yet; the orchestrator lands only branches whose `check-log` passes.
+## Checks (vouch gates its own repository: `vouch.toml`)
+- `scripts/check [--only <name>...] --dir <worktree>` is the allowed entry point: it runs `vouch run` (`--dir` always last), i.e. `fmt`, `clippy` (warnings are errors) and `test`, only those whose inputs changed. `--list` is gone (`vouch list`). `scripts/check-log [<ref>]` is `vouch status <ref>` (default HEAD), exit code passed through. `cargo fmt --all` fixes formatting.
+- `scripts/vouch <command> … --dir <path>` builds and runs any vouch command (plain `vouch` once installed). The wrappers (`check`, `check-log`, `report-branch`) always run the main checkout's vouch on the given `--dir`; a branch's own binary is only tested by its checks. `scripts/report-branch` is the merge report (commits, diffstat, `vouch status`). The orchestrator lands only branches whose `scripts/check-log` passes; once `vouch hooks install` has been run in the main checkout, the hooks refuse the rest.
 
 ## Things you can't see in the code
 - `example/` is a separate git repository (ignored here): knowledge-fabric's bash checks (`scripts/check`, `_log.sh`, `.githooks/`, `scripts/test-gate`) on a small Go/TS notes app. Reference and test bed only; agents clone it to `/tmp/claude/vouch/<task>/` and never change it.

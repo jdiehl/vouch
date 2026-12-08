@@ -92,7 +92,7 @@ fn export_commit(root: &Path, commit: &str) -> Result<tempfile::TempDir, String>
 /// branch's. Prints nothing.
 pub fn judge(repo: &Repo, rev: &str) -> Result<Judgement, String> {
     let root = &repo.root;
-    let branch = run::normalize_branch(root, &record::protected_branch(root)?)?;
+    let branch = run::normalize_branch(root, &record::protected_branch(root)?, "vouch.branch")?;
     let protected = run::load_protected(root, &branch)?;
     let commit = resolve_commit(root, rev)?;
     let loaded = Record::open(root)?.read()?;

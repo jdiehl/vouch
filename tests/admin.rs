@@ -285,8 +285,7 @@ fn an_invalid_gate_branch_in_the_tip_config_is_a_problem_not_an_error() {
         let o = vouch(d, args);
         assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
         assert!(
-            out(&o).contains("vouch.toml of main") && out(&o).contains("vouch hooks install")
-                || out(&o).contains("cannot read the protected config"),
+            out(&o).contains("vouch.toml of main") && out(&o).contains("vouch hooks install"),
             "{}",
             out(&o)
         );

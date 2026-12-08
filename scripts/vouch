@@ -1,0 +1,8 @@
+#!/bin/sh
+# Runs vouch of the MAIN checkout (never the binary of the branch being
+# judged) with the given arguments, unchanged, so `--dir <path>` stays last.
+# Until vouch is installed (`cargo install --path .`).
+here="$(cd "$(dirname "$0")/.." && pwd -P)" || exit 2
+common="$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)" || exit 2
+main="$(dirname "$common")"
+exec cargo run --release -q --manifest-path "$main/Cargo.toml" -- "$@"

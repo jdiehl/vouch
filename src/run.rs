@@ -138,9 +138,10 @@ fn new_run_id(root: &Path) -> String {
 
 /// The protected branch as a short name: one leading `refs/heads/` is
 /// stripped and the result must be a valid branch name.
-pub(crate) fn normalize_branch(root: &Path, raw: &str) -> Result<String, String> {
+/// `setting` names where `raw` came from, for the error message.
+pub(crate) fn normalize_branch(root: &Path, raw: &str, setting: &str) -> Result<String, String> {
     let name = raw.strip_prefix("refs/heads/").unwrap_or(raw);
-    let bad = || format!("invalid vouch.branch: {raw}");
+    let bad = || format!("invalid {setting}: {raw}");
     if name.is_empty() || name.starts_with('-') {
         return Err(bad());
     }
@@ -1007,7 +1008,8 @@ fn prepare(
     let (protected_cfg, fpr) = std::thread::scope(|s| {
         let listing = s.spawn(|| Fingerprinter::new(&repo.root, Source::Worktree));
         let protected_cfg = (|| {
-            let branch = normalize_branch(&repo.root, &record::protected_branch(&repo.root)?)?;
+            let raw = record::protected_branch(&repo.root)?;
+            let branch = normalize_branch(&repo.root, &raw, "vouch.branch")?;
             let protected = load_protected(&repo.root, &branch)?;
             Ok::<_, String>((branch, protected))
         })();

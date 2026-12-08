@@ -5,7 +5,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 quiet=0
 [ "${1:-}" = "-q" ] && quiet=1
-# The folder's name starts kf-test.: scripts/check honours a stub only below one.
+# The folder's name starts kf-test.
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/kf-test.XXXXXX")" || exit 1
 tmp="$(cd "$tmp" && pwd -P)" || exit 1
 trap 'case "$tmp" in /*/kf-test.?*) [[ "${tmp##*/}" == kf-test.?* ]] && rm -rf "$tmp" ;; esac' EXIT

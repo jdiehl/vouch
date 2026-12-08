@@ -84,7 +84,8 @@ pub fn which(repo: &Repo, paths: &[String], json: bool) -> Result<ExitCode, Stri
     // the same name with the same `inputs`, `run` and `file`; the match can
     // only over-report, never miss.
     let local = config::load_for(repo)?;
-    let branch = super::normalize_branch(&repo.root, &record::protected_branch(&repo.root)?)?;
+    let raw = record::protected_branch(&repo.root)?;
+    let branch = super::normalize_branch(&repo.root, &raw, "vouch.branch")?;
     let protected = super::load_protected(&repo.root, &branch)?;
     let mut matchers = Vec::new();
     let mut add = |key: String, c: &config::Check| -> Result<(), String> {

@@ -99,7 +99,7 @@ fn branch_changes(repo: &Repo, base: Option<&str>) -> Result<Vec<(String, Change
     let root = &repo.root;
     let base = match base {
         Some(b) => b.to_string(),
-        None => super::normalize_branch(root, &record::protected_branch(root)?)?,
+        None => super::normalize_branch(root, &record::protected_branch(root)?, "vouch.branch")?,
     };
     if base.is_empty() || base.starts_with('-') {
         return Err(format!("invalid ref: {base}"));

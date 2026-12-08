@@ -1,64 +1,7 @@
-#!/usr/bin/env bash
-# Interim check of this repository, until vouch gates itself (milestone M2).
-# Usage: scripts/check [--list] [--only <step>...] [--dir <worktree>]
-# - Steps, in order: fmt (cargo fmt --check), clippy (all targets, warnings
-#   are errors), test (cargo test). Without --only every step runs and stops
-#   at the first failure.
-# - --dir <worktree> must be the last argument: it checks that directory.
-# - A full run of a clean tree that passes records the tree id in
-#   .vouch-interim/passed of the main checkout; scripts/check-log reads it.
-#   --only never records.
-set -uo pipefail
-
-steps="fmt clippy test"
-only=""
-dir=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --list) printf '%s\n' $steps && exit 0 ;;
-    --only) shift && while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do only="$only $1" && shift; done && continue ;;
-    --dir) [ $# -eq 2 ] || { echo "check: --dir <worktree> must be the last argument" >&2 && exit 2; }; dir="$2" && shift 2 && continue ;;
-    *) echo "usage: scripts/check [--list] [--only <step>...] [--dir <worktree>]" >&2 && exit 2 ;;
-  esac
-done
-[ -n "$dir" ] || dir="$(git rev-parse --show-toplevel)"
-dir="$(cd "$dir" && pwd -P)" || exit 2
-for s in $only; do case " $steps " in *" $s "*) ;; *) echo "check: unknown step $s (scripts/check --list)" >&2 && exit 2 ;; esac; done
-
-run_step() {
-  case "$1" in
-    fmt) cargo fmt --manifest-path "$dir/Cargo.toml" --all --check ;;
-    clippy) cargo clippy --manifest-path "$dir/Cargo.toml" --all-targets -q -- -D warnings ;;
-    test) cargo test --manifest-path "$dir/Cargo.toml" -q ;;
-  esac
-}
-
-log_dir="/tmp/claude/vouch/check"
-mkdir -p "$log_dir"
-failed=0
-for s in ${only:-$steps}; do
-  start=$SECONDS
-  if run_step "$s" >"$log_dir/$s.log" 2>&1; then
-    printf '%-7s ok    %3ss\n' "$s" $((SECONDS - start))
-  else
-    printf '%-7s FAIL  %3ss\n' "$s" $((SECONDS - start))
-    tail -n 60 "$log_dir/$s.log" | cut -c1-200
-    printf 'full log: %s\n' "$log_dir/$s.log"
-    failed=1
-    [ -n "$only" ] || break
-  fi
-done
-
-if [ "$failed" = 1 ]; then echo "check: FAIL" && exit 1; fi
-if [ -z "$only" ]; then
-  if [ -z "$(git -C "$dir" status --porcelain)" ]; then
-    main="$(cd "$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir)/.." && pwd -P)"
-    mkdir -p "$main/.vouch-interim"
-    git -C "$dir" rev-parse 'HEAD^{tree}' >>"$main/.vouch-interim/passed"
-    echo "check: pass (tree recorded)"
-  else
-    echo "check: pass (not recorded: uncommitted changes)"
-  fi
-else
-  echo "check: pass (--only, not recorded)"
-fi
+#!/bin/sh
+# The allowed entry point for the checks: `vouch run` of the main checkout's
+# binary on the given --dir (default: the current directory). Arguments pass
+# through unchanged (`--only <check>...`, `--dir <path>` last); `--list` is
+# not supported (use `vouch list`).
+here="$(cd "$(dirname "$0")" && pwd -P)" || exit 2
+exec "$here/vouch" run "$@"
