@@ -127,6 +127,20 @@ pub struct Record {
 /// (a relative value is taken from the common dir). The config is read with
 /// `git config --file` only; no environment variable changes the result.
 pub fn record_dir(work_dir: &Path) -> Result<PathBuf, String> {
+    let printed = common_dir_printed(work_dir)?;
+    record_dir_in(work_dir, &work_dir.join(printed))
+}
+
+/// What `git rev-parse --git-common-dir` prints in `work_dir`. One command
+/// asks it of one directory once: the branch and the record both need it.
+fn common_dir_printed(work_dir: &Path) -> Result<String, String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(p) = seen.lock().unwrap_or_else(|e| e.into_inner()).get(work_dir) {
+        return Ok(p.clone());
+    }
     let out = repo::git(work_dir)
         .args(["rev-parse", "--git-common-dir"])
         .output()
@@ -135,7 +149,10 @@ pub fn record_dir(work_dir: &Path) -> Result<PathBuf, String> {
         return Err(format!("{} is not in a git repository", work_dir.display()));
     }
     let printed = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-    record_dir_in(work_dir, &work_dir.join(printed))
+    seen.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(work_dir.to_path_buf(), printed.clone());
+    Ok(printed)
 }
 
 /// The record directory seen through the `GIT_DIR` git hands a hook, not
@@ -162,14 +179,7 @@ pub fn record_dir_for_git_dir(git_dir: &Path) -> Result<PathBuf, String> {
 /// The protected branch: `vouch.branch` of the common config file (read as
 /// `vouch.recordDir` is), default `main`.
 pub fn protected_branch(work_dir: &Path) -> Result<String, String> {
-    let out = repo::git(work_dir)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("{} is not in a git repository", work_dir.display()));
-    }
-    let printed = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    let printed = common_dir_printed(work_dir)?;
     let common = work_dir.join(printed);
     let cfg = repo::git(work_dir)
         .arg("config")

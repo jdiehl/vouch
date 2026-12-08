@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Time vouch commands on a generated 1,500-file repository (RN-FAST-1).
+# Usage: scripts/bench [path-to-vouch-binary [plain|text-auto]]
+# (default binary: target/release/vouch; text-auto adds `* text=auto`).
+# Best of 5 runs per command: wall and user seconds. Repo: /tmp/claude/vouch/bench/repo-<variant>.
+set -eu
+here="$(cd "$(dirname "$0")/.." && pwd)"
+bin="${1:-$here/target/release/vouch}"
+variant="${2:-plain}" # plain | text-auto (adds `* text=auto` in .gitattributes)
+repo=/tmp/claude/vouch/bench/repo-$variant
+runs=5
+
+rm -rf "$repo"
+mkdir -p "$repo"
+cd "$repo"
+export GIT_AUTHOR_NAME=b GIT_AUTHOR_EMAIL=b@x GIT_COMMITTER_NAME=b GIT_COMMITTER_EMAIL=b@x
+git init -q -b main .
+mkdir -p src web scripts docs
+i=0
+while [ "$i" -lt 600 ]; do echo "package p$i" >"src/f$i.go"; i=$((i + 1)); done
+i=0
+while [ "$i" -lt 600 ]; do echo "export const x$i = $i" >"web/f$i.ts"; i=$((i + 1)); done
+i=0
+while [ "$i" -lt 295 ]; do echo "doc $i" >"docs/d$i.md"; i=$((i + 1)); done
+echo "go.mod" >go.mod
+echo "lock" >web/lock.yaml
+printf '#!/bin/sh\nexit 0\n' >scripts/ok
+chmod +x scripts/ok
+cat >vouch.toml <<'EOF'
+[global]
+inputs = ["go.mod", "web/lock.yaml"]
+
+[check.go]
+run = "true"
+inputs = ["src/**/*.go", "go.mod"]
+on_file = "true"
+
+[check.web]
+run = "true"
+inputs = ["web/**/*.ts"]
+on_file = "true"
+
+[check.docs]
+run = "true"
+inputs = ["docs/**", "*.md"]
+
+[check.scripts]
+run = "true"
+inputs = ["scripts/**"]
+EOF
+if [ "$variant" = text-auto ]; then echo '* text=auto' >.gitattributes; fi
+git add -A
+git commit -q -m init
+git ls-files | wc -l | tr -d ' ' | sed 's/^/files: /'
+
+# best-of-N wall and user seconds of a command.
+best() {
+  label="$1"
+  shift
+  bw=999999
+  bu=999999
+  n=0
+  while [ "$n" -lt "$runs" ]; do
+    out="$({ TIMEFORMAT='%R %U'; time "$@" >/dev/null 2>&1; } 2>&1 || true)"
+    w="${out% *}"
+    u="${out#* }"
+    bw="$(echo "$w $bw" | awk '{print ($1<$2)?$1:$2}')"
+    bu="$(echo "$u $bu" | awk '{print ($1<$2)?$1:$2}')"
+    n=$((n + 1))
+  done
+  printf '%-22s wall %s s  user %s s\n' "$label" "$bw" "$bu"
+}
+
+"$bin" run >/dev/null 2>&1 || true # warm: record passes
+best "run (no-op)" "$bin" run
+best "which" "$bin" which src/f1.go
+best "plan" "$bin" plan
+best "plan --branch" "$bin" plan --branch
+best "run --files" "$bin" run --files src/f1.go
+best "list" "$bin" list
+best "status" "$bin" status

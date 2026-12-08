@@ -5,7 +5,7 @@ use crate::config::{Check, Config, PathMatcher};
 use crate::process::{run_sh, Output, Status};
 use crate::repo::git;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -58,6 +58,77 @@ fn blob_id(fmt: ObjectFormat, content: &[u8]) -> String {
     }
 }
 
+/// The blob id of the file at `path`, read in full and hashed in this
+/// process; `None` when it cannot be read or changes size while read (git then
+/// decides). With `no_cr`, also `None` when the content has a CR byte (line
+/// ending conversion could change it).
+fn hash_file_in_process(fmt: ObjectFormat, path: &Path, no_cr: bool) -> Option<String> {
+    fn feed<D: Digest>(mut h: D, mut f: std::fs::File, len: u64, no_cr: bool) -> Option<D> {
+        use std::io::Read;
+        h.update(format!("blob {len}\0").as_bytes());
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut left = len;
+        while left > 0 {
+            let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+            let n = f.read(&mut buf[..want]).ok()?;
+            if n == 0 {
+                return None;
+            }
+            if no_cr && buf[..n].contains(&b'\r') {
+                return None;
+            }
+            h.update(&buf[..n]);
+            left -= n as u64;
+        }
+        // Longer than the header said: it changed under us.
+        if f.read(&mut buf[..1]).ok()? != 0 {
+            return None;
+        }
+        Some(h)
+    }
+    let f = std::fs::File::open(path).ok()?;
+    let md = f.metadata().ok()?;
+    if !md.is_file() {
+        return None;
+    }
+    match fmt {
+        ObjectFormat::Sha1 => {
+            feed(sha1::Sha1::new(), f, md.len(), no_cr).map(|h| hex(&h.finalize()))
+        }
+        ObjectFormat::Sha256 => feed(Sha256::new(), f, md.len(), no_cr).map(|h| hex(&h.finalize())),
+    }
+}
+
+/// Paths whose content git may convert on the way in.
+#[derive(Default)]
+struct Conversions {
+    /// Filter, ident or encoding: only git can tell.
+    hard: HashSet<String>,
+    /// Line endings only (`text`, `eol`, `crlf`).
+    eol: HashSet<String>,
+}
+
+/// `local[k]` is the id of `order[k]`; the result has `total` slots, empty
+/// for every path without an id. A short `local` leaves slots empty; ids
+/// never move to another path.
+fn place_ids(total: usize, order: &[usize], local: Vec<Option<String>>) -> Vec<Option<String>> {
+    let mut ids: Vec<Option<String>> = vec![None; total];
+    for (&i, id) in order.iter().zip(local) {
+        ids[i] = id;
+    }
+    ids
+}
+
+/// The ids when every slot has one; an error otherwise.
+fn all_ids(ids: Vec<Option<String>>) -> Result<Vec<String>, String> {
+    let n = ids.len();
+    let found: Vec<String> = ids.into_iter().flatten().collect();
+    if found.len() != n {
+        return Err("a file has no object id".to_string());
+    }
+    Ok(found)
+}
+
 fn hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -75,6 +146,20 @@ struct Entry {
     intent_to_add: bool,
 }
 
+/// What repository config may do to content on the way into git.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConfigConversion {
+    /// Nothing.
+    None,
+    /// Line endings only (`core.autocrlf`, `core.eol`): content without a
+    /// CR byte is stored as it is.
+    Eol,
+    /// Unknown: git hashes every file.
+    Unknown,
+}
+
+/// The files of a source, `core.fileMode`, and what config may convert.
+type Listed = (BTreeMap<String, Entry>, bool, ConfigConversion);
 type Triple = (String, String);
 type Resolved = Result<Option<Triple>, String>;
 
@@ -110,6 +195,7 @@ pub struct Fingerprinter {
     fmt: ObjectFormat,
     /// `core.fileMode`: false takes the mode of a tracked file from the index.
     file_mode: bool,
+    conversion: ConfigConversion,
     entries: BTreeMap<String, Entry>,
     resolved: HashMap<String, Resolved>,
     computed_dir: PathBuf,
@@ -254,8 +340,23 @@ enum Class {
 impl Fingerprinter {
     /// `root` is the top directory of the work tree.
     pub fn new(root: &Path, source: Source) -> Result<Fingerprinter, String> {
-        let fmt = object_format(root, &source)?;
-        let (entries, file_mode) = Self::list_entries(root, &source, fmt)?;
+        let (fmt, listing) = if matches!(source, Source::Index { .. }) {
+            // The intent-to-add lookup needs the format first.
+            let fmt = object_format(root, &source)?;
+            (fmt, Self::list_entries(root, &source, Some(fmt))?)
+        } else {
+            let (fmt, listing) = std::thread::scope(|s| {
+                let fmt = s.spawn(|| object_format(root, &source));
+                let listing = Self::list_entries(root, &source, None);
+                (
+                    fmt.join()
+                        .unwrap_or_else(|_| Err("git worker failed".into())),
+                    listing,
+                )
+            });
+            (fmt?, listing?)
+        };
+        let (entries, file_mode, conversion) = listing;
         let computed_dir = match &source {
             Source::Commit { export_dir, .. } => export_dir.clone(),
             _ => root.to_path_buf(),
@@ -265,6 +366,7 @@ impl Fingerprinter {
             source,
             fmt,
             file_mode,
+            conversion,
             entries,
             resolved: HashMap::new(),
             computed_dir,
@@ -282,9 +384,11 @@ impl Fingerprinter {
         if !self.is_worktree() {
             return Ok(());
         }
-        let (entries, file_mode) = Self::list_entries(&self.root, &self.source, self.fmt)?;
+        let (entries, file_mode, conversion) =
+            Self::list_entries(&self.root, &self.source, Some(self.fmt))?;
         self.entries = entries;
         self.file_mode = file_mode;
+        self.conversion = conversion;
         self.resolved.clear();
         self.computed_cache.clear();
         Ok(())
@@ -293,31 +397,86 @@ impl Fingerprinter {
     fn list_entries(
         root: &Path,
         source: &Source,
-        fmt: ObjectFormat,
-    ) -> Result<(BTreeMap<String, Entry>, bool), String> {
+        fmt: Option<ObjectFormat>,
+    ) -> Result<Listed, String> {
         let source = source.clone();
         let mut file_mode = true;
+        let mut conversion = ConfigConversion::None;
         let list = match &source {
             Source::Worktree => {
-                let out = git(root)
-                    .args(["config", "--type=bool", "--get", "core.fileMode"])
-                    .output()
-                    .map_err(|e| format!("cannot run git: {e}"))?;
+                // Independent git processes: run them side by side.
+                let (mode_out, conv_out, tracked, others) = std::thread::scope(|s| {
+                    let tracked =
+                        s.spawn(|| run_git(root, &source, &["ls-files", "-s", "-t", "-z"]));
+                    let others = s.spawn(|| {
+                        run_git(
+                            root,
+                            &source,
+                            &["ls-files", "-z", "--others", "--exclude-standard"],
+                        )
+                    });
+                    let conv = s.spawn(|| {
+                        git(root)
+                            .args([
+                                "config",
+                                "-z",
+                                "--get-regexp",
+                                r"^core\.(autocrlf|safecrlf|eol)$",
+                            ])
+                            .output()
+                            .map_err(|e| format!("cannot run git: {e}"))
+                    });
+                    let mode_out = git(root)
+                        .args(["config", "--type=bool", "--get", "core.fileMode"])
+                        .output()
+                        .map_err(|e| format!("cannot run git: {e}"));
+                    let join = |h: std::thread::ScopedJoinHandle<'_, Result<Vec<u8>, String>>| {
+                        h.join().unwrap_or_else(|_| Err("git worker failed".into()))
+                    };
+                    let conv = conv
+                        .join()
+                        .unwrap_or_else(|_| Err("git worker failed".into()));
+                    (mode_out, conv, join(tracked), join(others))
+                });
+                let out = mode_out?;
                 if out.status.success() {
                     file_mode = String::from_utf8_lossy(&out.stdout).trim() != "false";
                 }
+                // Line-ending settings change what git stores only for
+                // content with a CR byte. `core.safecrlf` only warns or
+                // refuses. A failed read means: git hashes every file.
+                conversion = match conv_out {
+                    Ok(o) => match o.status.code() {
+                        Some(1) => ConfigConversion::None,
+                        Some(0) => {
+                            let eol =
+                                o.stdout
+                                    .split(|b| *b == 0)
+                                    .filter(|e| !e.is_empty())
+                                    .any(|e| {
+                                        !e.eq_ignore_ascii_case(b"core.autocrlf\nfalse")
+                                            && !e
+                                                .to_ascii_lowercase()
+                                                .starts_with(b"core.safecrlf\n")
+                                    });
+                            if eol {
+                                ConfigConversion::Eol
+                            } else {
+                                ConfigConversion::None
+                            }
+                        }
+                        _ => ConfigConversion::Unknown,
+                    },
+                    Err(_) => ConfigConversion::Unknown,
+                };
                 let mut l = parse_listing(
-                    &run_git(root, &source, &["ls-files", "-s", "-t", "-z"])?,
+                    &tracked?,
                     Listing::Files {
                         tagged: true,
                         strict: false,
                     },
                 )?;
-                let others = run_git(
-                    root,
-                    &source,
-                    &["ls-files", "-z", "--others", "--exclude-standard"],
-                )?;
+                let others = others?;
                 for p in others.split(|b| *b == 0).filter(|p| !p.is_empty()) {
                     // A nested repository is listed as a directory.
                     if p.ends_with(b"/") {
@@ -343,6 +502,7 @@ impl Fingerprinter {
                         strict: true,
                     },
                 )?;
+                let fmt = fmt.ok_or("object format unknown")?;
                 mark_intent_to_add(root, &source, fmt, &mut l)?;
                 l.retain(|(_, e)| !e.intent_to_add);
                 l
@@ -362,7 +522,7 @@ impl Fingerprinter {
             // A tracked entry wins over the untracked listing of the same path.
             entries.entry(p).or_insert(e);
         }
-        Ok((entries, file_mode))
+        Ok((entries, file_mode, conversion))
     }
 
     /// Replace the environment `[env]` reads (default: this process's).
@@ -448,7 +608,133 @@ impl Fingerprinter {
 
     /// Object ids git gives to the files at `paths` (attributes and clean
     /// filters applied), in order.
+    ///
+    /// A file no attribute or config can convert is hashed here, byte for byte
+    /// as git stores it; so is a file that only line ending handling could
+    /// convert, when it has no CR byte. Every other file (and any file this
+    /// cannot read in full) goes to git.
     fn hash_files(&self, paths: &[&str]) -> Result<Vec<String>, String> {
+        let mut ids = self.hash_in_process(paths);
+        let rest: Vec<usize> = (0..paths.len()).filter(|&i| ids[i].is_none()).collect();
+        if !rest.is_empty() {
+            let names: Vec<&str> = rest.iter().map(|&i| paths[i]).collect();
+            let from_git = self.hash_files_git(&names)?;
+            if from_git.len() != rest.len() {
+                return Err("git hash-object returned a wrong number of ids".to_string());
+            }
+            for (&i, id) in rest.iter().zip(from_git) {
+                ids[i] = Some(id);
+            }
+        }
+        all_ids(ids)
+    }
+
+    /// The ids of the `paths` hashed here, in order; empty for each one left
+    /// to git.
+    fn hash_in_process(&self, paths: &[&str]) -> Vec<Option<String>> {
+        let none = || vec![None; paths.len()];
+        if self.conversion == ConfigConversion::Unknown {
+            return none();
+        }
+        let Ok(conv) = self.converted_paths(paths) else {
+            return none();
+        };
+        // (index, content must have no CR)
+        let plain: Vec<(usize, bool)> = (0..paths.len())
+            .filter(|&i| !conv.hard.contains(paths[i]))
+            .map(|i| {
+                let eol = self.conversion == ConfigConversion::Eol || conv.eol.contains(paths[i]);
+                (i, eol)
+            })
+            .collect();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8)
+            .min(plain.len() / 50)
+            .max(1);
+        let size = plain.len().div_ceil(workers).max(1);
+        let fmt = self.fmt;
+        let root = &self.root;
+        let local: Vec<Option<String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = plain
+                .chunks(size)
+                .map(|c| {
+                    let h = s.spawn(move || {
+                        c.iter()
+                            .map(|&(i, no_cr)| {
+                                hash_file_in_process(fmt, &root.join(paths[i]), no_cr)
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    (h, c.len())
+                })
+                .collect();
+            handles
+                .into_iter()
+                // A failed worker gives no ids for its chunk, never fewer.
+                .flat_map(|(h, n)| h.join().unwrap_or_else(|_| vec![None; n]))
+                .collect()
+        });
+        let order: Vec<usize> = plain.iter().map(|&(i, _)| i).collect();
+        place_ids(paths.len(), &order, local)
+    }
+
+    /// The `paths` that carry an attribute which can change content on the
+    /// way into git (anything set to other than unspecified or unset). One
+    /// `git check-attr` for all of them; an error means: ask git for all.
+    fn converted_paths(&self, paths: &[&str]) -> Result<Conversions, String> {
+        const ATTRS: [&str; 6] = [
+            "filter",
+            "text",
+            "eol",
+            "ident",
+            "working-tree-encoding",
+            "crlf",
+        ];
+        let mut child = git(&self.root)
+            .args(["check-attr", "-z", "--stdin"])
+            .args(ATTRS)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot run git: {e}"))?;
+        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+        let input: Vec<u8> = paths
+            .iter()
+            .flat_map(|p| p.bytes().chain(std::iter::once(0)))
+            .collect();
+        let writer = std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("cannot run git: {e}"))?;
+        let _ = writer.join();
+        if !out.status.success() {
+            return Err("git check-attr failed".to_string());
+        }
+        let fields: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+        // path, attribute, value; then an empty tail after the last NUL.
+        if fields.len() != paths.len() * ATTRS.len() * 3 + 1 {
+            return Err("git check-attr returned an unexpected answer".to_string());
+        }
+        let mut conv = Conversions::default();
+        let (triples, _) = fields.as_chunks::<3>();
+        for [path, attr, value] in triples {
+            if *value == b"unspecified" || *value == b"unset" {
+                continue;
+            }
+            let path = String::from_utf8_lossy(path).into_owned();
+            match *attr {
+                b"text" | b"eol" | b"crlf" => conv.eol.insert(path),
+                _ => conv.hard.insert(path),
+            };
+        }
+        Ok(conv)
+    }
+
+    fn hash_files_git(&self, paths: &[&str]) -> Result<Vec<String>, String> {
         // Looking up attributes dominates; several git processes share the work.
         const CHUNK_MIN: usize = 200;
         let workers = std::thread::available_parallelism()
@@ -548,13 +834,14 @@ impl Fingerprinter {
         }
         let names: Vec<&str> = todo.iter().map(|(p, _)| p.as_str()).collect();
         let results: Vec<Result<String, String>> = match self.hash_files(&names) {
-            Ok(ids) => ids.into_iter().map(Ok).collect(),
-            // One unreadable file must not hide the others.
-            Err(_) => names
+            Ok(ids) if ids.len() == names.len() => ids.into_iter().map(Ok).collect(),
+            // One unreadable file must not hide the others; a wrong count of
+            // ids is never matched up by position.
+            _ => names
                 .iter()
                 .map(|p| {
-                    self.hash_files(&[p])
-                        .map(|mut v| v.remove(0))
+                    self.hash_files_git(&[p])
+                        .and_then(|v| v.into_iter().next().ok_or_else(|| "no object id".into()))
                         .map_err(|e| format!("cannot hash {p}: {e}"))
                 })
                 .collect(),
@@ -563,10 +850,7 @@ impl Fingerprinter {
             let v = match r {
                 Ok(id) => Ok(Some((mode, id))),
                 // Gone between listing and hashing.
-                Err(e) if std::fs::symlink_metadata(self.root.join(&p)).is_err() => {
-                    let _ = e;
-                    Ok(None)
-                }
+                Err(_) if std::fs::symlink_metadata(self.root.join(&p)).is_err() => Ok(None),
                 Err(e) => Err(e),
             };
             self.resolved.insert(p, v);
@@ -1034,6 +1318,15 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_of_a_fixed_tree_is_pinned() {
+        let r = base();
+        assert_eq!(
+            r.wt(CFG),
+            "1bf9f9ba3633a5c5e82074d925c6b0e61e0841f41044638aecab01e3ca99135c"
+        );
+    }
+
+    #[test]
     fn older_commit_differs_and_matches_a_checkout_of_it() {
         let r = base();
         let old = r.git(&["rev-parse", "HEAD"]);
@@ -1075,6 +1368,186 @@ mod tests {
         let w = r.wt(CFG);
         assert_eq!(r.idx(CFG), w);
         assert_eq!(r.at(&c, CFG), w);
+    }
+
+    /// Blob ids vouch reads from the work tree for `paths`, and what `git add`
+    /// stores for them; the set of paths vouch leaves to git.
+    fn work_tree_ids_vs_git(
+        r: &TestRepo,
+        paths: &[&str],
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        r.git(&["add", "-A"]);
+        let staged = r.git(&["ls-files", "-s"]);
+        let expected: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                staged
+                    .lines()
+                    .find(|l| l.ends_with(&format!("\t{p}")))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        let mut f = Fingerprinter::new(r.root(), Source::Worktree).unwrap();
+        let owned: Vec<String> = paths.iter().map(|p| p.to_string()).collect();
+        let map = f.file_map(&owned).unwrap();
+        let got: Vec<String> = paths
+            .iter()
+            .map(|p| map[*p].split(' ').nth(1).unwrap().to_string())
+            .collect();
+        let names: Vec<&str> = paths.to_vec();
+        let mut left: Vec<String> = f
+            .hash_in_process(&names)
+            .iter()
+            .zip(&names)
+            .filter(|(id, _)| id.is_none())
+            .map(|(_, p)| p.to_string())
+            .collect();
+        left.sort();
+        (got, expected, left)
+    }
+
+    fn plain_files(r: &TestRepo) -> Vec<&'static str> {
+        r.write("plain.txt", "hello\n");
+        fs::write(r.root().join("empty"), b"").unwrap();
+        fs::write(r.root().join("bin.dat"), [0u8, 159, 146, 150, 0, 255]).unwrap();
+        fs::write(r.root().join("crlf.txt"), b"a\r\nb\r\n").unwrap();
+        fs::write(r.root().join("run.sh"), b"#!/bin/sh\n").unwrap();
+        let mut perm = fs::metadata(r.root().join("run.sh")).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(r.root().join("run.sh"), perm).unwrap();
+        std::os::unix::fs::symlink("plain.txt", r.root().join("link")).unwrap();
+        vec![
+            "plain.txt",
+            "empty",
+            "bin.dat",
+            "crlf.txt",
+            "run.sh",
+            "link",
+        ]
+    }
+
+    #[test]
+    fn in_process_blob_ids_equal_git_for_plain_files() {
+        for fmt in ["sha1", "sha256"] {
+            let r = TestRepo::with_format(fmt);
+            let paths = plain_files(&r);
+            let (got, expected, left) = work_tree_ids_vs_git(&r, &paths);
+            assert_eq!(got, expected, "{fmt}");
+            assert!(left.is_empty(), "{fmt}: {left:?}");
+        }
+    }
+
+    #[test]
+    fn files_with_conversion_attributes_are_left_to_git() {
+        let r = TestRepo::new();
+        r.write(
+            ".gitattributes",
+            "auto.txt text=auto\nup.f filter=up\nid.i ident\nenc.e working-tree-encoding=UTF-16\nnotext.n -text\nlf.eol eol=lf\nold.crlf crlf\n",
+        );
+        fs::write(
+            r.root().join(".git/info/attributes"),
+            "info.txt text eol=crlf\n",
+        )
+        .unwrap();
+        r.git(&["config", "filter.up.clean", "tr a-z A-Z"]);
+        fs::write(r.root().join("auto.txt"), b"a\r\nb\r\n").unwrap();
+        r.write("up.f", "shout\n");
+        r.write("id.i", "$Id$\n");
+        r.write("notext.n", "a\r\nb\r\n");
+        r.write("plain.txt", "p\n");
+        fs::write(r.root().join("lf.eol"), b"a\r\nb\r\n").unwrap();
+        fs::write(r.root().join("old.crlf"), b"a\r\nb\r\n").unwrap();
+        fs::write(r.root().join("info.txt"), b"a\r\nb\r\n").unwrap();
+        // UTF-16 with a byte order mark: "hi\n".
+        fs::write(
+            r.root().join("enc.e"),
+            [0xFFu8, 0xFE, b'h', 0, b'i', 0, b'\n', 0],
+        )
+        .unwrap();
+        let paths = [
+            "auto.txt",
+            "up.f",
+            "id.i",
+            "notext.n",
+            "plain.txt",
+            "lf.eol",
+            "old.crlf",
+            "info.txt",
+            "enc.e",
+        ];
+        let (got, expected, left) = work_tree_ids_vs_git(&r, &paths);
+        assert_eq!(got, expected);
+        assert_eq!(
+            left,
+            ["auto.txt", "enc.e", "id.i", "info.txt", "lf.eol", "old.crlf", "up.f"]
+        );
+        // The converted ones differ from their raw content.
+        assert_ne!(got[0], blob_id(ObjectFormat::Sha1, b"a\r\nb\r\n"));
+        assert_ne!(got[1], blob_id(ObjectFormat::Sha1, b"shout\n"));
+    }
+
+    #[test]
+    fn line_ending_conversion_only_matters_with_a_cr_byte() {
+        // (config key, value, attributes): LF-only files are hashed here, files
+        // with a CR go to git; both agree with git.
+        for (key, val, attrs) in [
+            ("core.autocrlf", "true", ""),
+            ("core.autocrlf", "input", ""),
+            ("core.eol", "crlf", "* text=auto\n"),
+            ("core.safecrlf", "warn", "* text=auto\n"),
+            ("core.autocrlf", "false", "* text=auto\n"),
+            ("user.name", "x", "* text=auto\n"),
+            ("user.name", "x", "* text eol=crlf\n"),
+        ] {
+            let r = TestRepo::new();
+            r.git(&["config", key, val]);
+            r.write(".gitattributes", attrs);
+            r.write("lf.txt", "a\nb\n");
+            fs::write(r.root().join("crlf.txt"), b"a\r\nb\r\n").unwrap();
+            fs::write(r.root().join("lone.txt"), b"a\rb\n").unwrap();
+            let (got, expected, left) =
+                work_tree_ids_vs_git(&r, &["lf.txt", "crlf.txt", "lone.txt"]);
+            assert_eq!(got, expected, "{key}={val} {attrs:?}");
+            let eol =
+                attrs.contains("text") || val == "true" || val == "input" || key == "core.eol";
+            let want: &[&str] = if eol { &["crlf.txt", "lone.txt"] } else { &[] };
+            assert_eq!(left, want, "{key}={val} {attrs:?}");
+        }
+    }
+
+    #[test]
+    fn config_conversion_kinds() {
+        for (key, val, want) in [
+            ("core.autocrlf", "true", ConfigConversion::Eol),
+            ("core.autocrlf", "input", ConfigConversion::Eol),
+            ("core.autocrlf", "false", ConfigConversion::None),
+            ("core.eol", "crlf", ConfigConversion::Eol),
+            ("core.safecrlf", "warn", ConfigConversion::None),
+        ] {
+            let r = TestRepo::new();
+            r.git(&["config", key, val]);
+            let f = Fingerprinter::new(r.root(), Source::Worktree).unwrap();
+            assert_eq!(f.conversion, want, "{key}={val}");
+        }
+    }
+
+    #[test]
+    fn missing_or_short_ids_are_never_shifted_or_dropped() {
+        let id = |s: &str| Some(s.to_string());
+        // A short answer leaves the last slots empty; ids stay with their path.
+        let placed = place_ids(4, &[0, 2, 3], vec![id("a"), id("b")]);
+        assert_eq!(placed, [id("a"), None, id("b"), None]);
+        // A failed worker (all empty for its chunk) leaves its paths empty.
+        let placed = place_ids(3, &[0, 1, 2], vec![id("a"), None, None]);
+        assert_eq!(placed, [id("a"), None, None]);
+        // Only a complete answer passes.
+        assert!(all_ids(placed).is_err());
+        assert_eq!(
+            all_ids(vec![id("a"), id("b")]).unwrap(),
+            ["a".to_string(), "b".to_string()]
+        );
     }
 
     #[test]

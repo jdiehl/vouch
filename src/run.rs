@@ -996,10 +996,23 @@ fn prepare(
     changed: Option<&[(String, hint::Change)]>,
 ) -> Result<Prepared, String> {
     let local = config::load_for(repo)?;
-    let branch = normalize_branch(&repo.root, &record::protected_branch(&repo.root)?)?;
-    let protected = load_protected(&repo.root, &branch)?;
+    // The work tree listing and the protected tip's config are independent
+    // git calls: read them side by side. Errors keep their old order.
+    let (protected_cfg, fpr) = std::thread::scope(|s| {
+        let listing = s.spawn(|| Fingerprinter::new(&repo.root, Source::Worktree));
+        let protected_cfg = (|| {
+            let branch = normalize_branch(&repo.root, &record::protected_branch(&repo.root)?)?;
+            let protected = load_protected(&repo.root, &branch)?;
+            Ok::<_, String>((branch, protected))
+        })();
+        let fpr = listing
+            .join()
+            .unwrap_or_else(|_| Err("git worker failed".into()));
+        (protected_cfg, fpr)
+    });
+    let (branch, protected) = protected_cfg?;
+    let mut fpr = fpr?;
 
-    let mut fpr = Fingerprinter::new(&repo.root, Source::Worktree)?;
     let local_shared = fpr.shared(&local)?;
     let protected_shared = protected.as_ref().map(|c| fpr.shared(c)).transpose()?;
     let local_fps = fingerprints(&mut fpr, &local, &local_shared);
