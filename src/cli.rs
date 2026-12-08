@@ -77,6 +77,13 @@ pub enum Command {
         #[command(subcommand)]
         action: HooksCommand,
     },
+    /// Internal: what the installed git hooks run.
+    #[command(hide = true)]
+    Hook {
+        name: String,
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        args: Vec<String>,
+    },
     /// Check the setup.
     Doctor,
     /// Read the event log.
@@ -134,7 +141,7 @@ pub enum HooksCommand {
 impl Command {
     /// `init` and `doctor` work without a vouch.toml.
     pub fn needs_config(&self) -> bool {
-        !matches!(self, Command::Init | Command::Doctor)
+        !matches!(self, Command::Init | Command::Doctor | Command::Hook { .. })
     }
 
     pub fn name(&self) -> &'static str {
@@ -151,6 +158,7 @@ impl Command {
             Command::Config { .. } => "config",
             Command::Init => "init",
             Command::Hooks { .. } => "hooks",
+            Command::Hook { .. } => "hook",
             Command::Doctor => "doctor",
             Command::Events { .. } => "events",
             Command::Prune => "prune",

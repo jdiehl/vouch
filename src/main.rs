@@ -8,7 +8,9 @@ mod excerpt;
 mod file;
 #[allow(dead_code)]
 mod fingerprint;
+mod gate;
 mod hint;
+mod hooks;
 mod init;
 #[allow(dead_code)]
 mod process;
@@ -22,7 +24,7 @@ mod status;
 
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser};
-use cli::{Cli, Command, ConfigCommand};
+use cli::{Cli, Command, ConfigCommand, HooksCommand};
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -113,6 +115,9 @@ fn main() -> ExitCode {
         }
         None => Command::Run(cli.run),
     };
+    if let Command::Hook { name, args } = &command {
+        return gate::run_hook(name, args);
+    }
     let name = command.name();
     let fail = |msg: &str| usage_error(cli.json, name, msg);
     let repo = match repo::resolve(
@@ -236,6 +241,12 @@ fn main() -> ExitCode {
             }
         }
         Command::Init => match init::init(&repo, cli.json) {
+            Ok(code) => code,
+            Err(msg) => fail(&msg),
+        },
+        Command::Hooks {
+            action: HooksCommand::Install,
+        } => match hooks::install(&repo, cli.json) {
             Ok(code) => code,
             Err(msg) => fail(&msg),
         },

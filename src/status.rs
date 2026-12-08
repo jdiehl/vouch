@@ -162,15 +162,105 @@ pub fn judge_with(
             export_dir,
         },
     )?;
-    let local_shared = fpr.shared(&local)?;
+    judge_source(&mut fpr, commit, &local, protected, branch, loaded)
+}
+
+/// The staged `vouch.toml` (of the hook's index); `None` when it is not staged.
+fn load_config_index(root: &Path) -> Result<Option<Config>, String> {
+    let o = git_out(root, &["ls-files", "-s", "-z", "--", "vouch.toml"])?;
+    if !o.status.success() {
+        return Err("cannot read the index".to_string());
+    }
+    if o.stdout.is_empty() {
+        return Ok(None);
+    }
+    let o = git_out(root, &["show", ":vouch.toml"])?;
+    if !o.status.success() {
+        return Err("cannot read the staged vouch.toml".to_string());
+    }
+    let text = String::from_utf8(o.stdout)
+        .map_err(|_| "staged vouch.toml: not valid UTF-8".to_string())?;
+    Config::parse(&text)
+        .map(Some)
+        .map_err(|m| format!("staged vouch.toml: {m}"))
+}
+
+/// What the `pre-commit` gate needs to know about the staged content.
+pub struct IndexJudgement {
+    pub judgement: Judgement,
+    /// Entries whose fingerprint of the work tree differs from the one of the
+    /// index: a tracked input changed, deleted or unstaged, or an untracked
+    /// input exists.
+    pub differing: Vec<String>,
+}
+
+/// Judge the index (`GIT_INDEX_FILE` of the hook, through the hook
+/// environment) the way [`judge_with`] judges a commit, and compare it with
+/// the work tree.
+pub fn judge_index(
+    root: &Path,
+    branch: &str,
+    protected: Option<Config>,
+    loaded: &Loaded,
+) -> Result<IndexJudgement, String> {
+    let local = load_config_index(root)?;
+    if local.is_none() && protected.is_none() {
+        return Err(format!("no vouch.toml staged or on {branch}"));
+    }
+    let local = local.unwrap_or_default();
+    let mut idx = Fingerprinter::new(root, Source::Index { index_file: None })?;
+    let mut wt = Fingerprinter::new(root, Source::Worktree)?;
+    let mut differing = Vec::new();
+    let mut compare = |cfg: &Config, name_suffix: &str| -> Result<(), String> {
+        let si = idx.shared(cfg)?;
+        let sw = wt.shared(cfg)?;
+        for (n, c) in &cfg.check {
+            if c.run.is_none() {
+                continue;
+            }
+            if idx.check(&si, c) != wt.check(&sw, c) {
+                differing.push(format!("{n}{name_suffix}"));
+            }
+        }
+        Ok(())
+    };
+    compare(&local, "")?;
+    if let Some(p) = &protected {
+        compare(p, &format!("@{branch}"))?;
+    }
+    let judgement = judge_source(
+        &mut idx,
+        "index".to_string(),
+        &local,
+        protected,
+        branch,
+        loaded,
+    )?;
+    Ok(IndexJudgement {
+        judgement,
+        differing,
+    })
+}
+
+/// The judging shared by commits and the index: fingerprints from `fpr`,
+/// both configs merged into entries, each entry needs a pass in `loaded`.
+fn judge_source(
+    fpr: &mut Fingerprinter,
+    commit: String,
+    local: &Config,
+    protected: Option<Config>,
+    branch: &str,
+    loaded: &Loaded,
+) -> Result<Judgement, String> {
+    let local_shared = fpr.shared(local)?;
     let protected_shared = protected.as_ref().map(|c| fpr.shared(c)).transpose()?;
-    let local_fps = fingerprints(&mut fpr, &local, &local_shared);
+    let local_fps = fingerprints(fpr, local, &local_shared);
     let protected_fps = match (&protected, &protected_shared) {
-        (Some(c), Some(s)) => Some(fingerprints(&mut fpr, c, s)),
+        (Some(c), Some(s)) => Some(fingerprints(fpr, c, s)),
         _ => None,
     };
     let (items, map) = run::build_items(
-        &local,
+        local,
         protected.as_ref(),
         branch,
         &local_fps,

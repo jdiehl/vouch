@@ -45,12 +45,27 @@ pub fn clear_git_env(cmd: &mut Command) {
     }
 }
 
+/// The few git variables a hook keeps for every git call it makes: the git
+/// directory git gave it, the quarantine of a push in progress and the index
+/// of the commit in progress.
+static HOOK_ENV: std::sync::OnceLock<Vec<(&'static str, OsString)>> = std::sync::OnceLock::new();
+
+/// Set once by `vouch hook`; every [`git`] command carries these variables.
+pub fn set_hook_env(vars: Vec<(&'static str, OsString)>) {
+    let _ = HOOK_ENV.set(vars);
+}
+
 /// A git command in `dir`, immune to the caller's git environment.
 pub fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     clear_git_env(&mut cmd);
     // Replace refs must not change what a commit contains.
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    if let Some(vars) = HOOK_ENV.get() {
+        for (k, v) in vars {
+            cmd.env(k, v);
+        }
+    }
     cmd.arg("-C").arg(dir);
     cmd
 }
