@@ -2,7 +2,9 @@
 
 use crate::cli::RunArgs;
 use crate::config::{self, Check, Config};
-use crate::fingerprint::{Fingerprinter, Shared, Source};
+use crate::excerpt::Matchers;
+use crate::fingerprint::{Fingerprinter, Parts, Shared, Source};
+use crate::hint;
 use crate::process::{self, Status};
 use crate::record::{self, Entry as RecordEntry, Loaded, Record};
 use crate::repo::{git, Repo};
@@ -17,6 +19,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+mod output;
+mod plan;
+
+pub use plan::plan;
+
 /// Time a `require` command may take.
 const REQUIRE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -26,6 +33,7 @@ pub struct Options {
     /// `Some` when `--fail-fast` or `--no-fail-fast` was given.
     pub fail_fast: Option<bool>,
     pub quiet: bool,
+    pub json: bool,
 }
 
 /// Set by the signal handler (SIGINT, SIGTERM): the run is cancelled.
@@ -489,6 +497,7 @@ struct Done {
     secs: f64,
     note: Option<String>,
     log: Option<PathBuf>,
+    attempts: Option<u32>,
 }
 
 impl Done {
@@ -498,6 +507,7 @@ impl Done {
             secs: 0.0,
             note,
             log: None,
+            attempts: None,
         }
     }
 }
@@ -513,6 +523,8 @@ struct Ctx<'a> {
     run_dir: PathBuf,
     /// For a running item, the items it covers in this run.
     covers_run: Vec<Vec<usize>>,
+    /// The fingerprint components of each entry, for its hint.
+    parts: Vec<Option<Parts>>,
     results: Mutex<Vec<Option<Done>>>,
     errors: Mutex<Vec<String>>,
 }
@@ -541,8 +553,16 @@ impl Ctx<'_> {
         st.fpr.check(shared, &item.check)
     }
 
+    /// Remember what the fingerprint of `idx` was made of.
+    fn write_hint(&self, idx: usize, fp: &str) {
+        if let Some(p) = &self.parts[idx] {
+            hint::write(self.record.dir(), &self.items[idx].key, fp, p);
+        }
+    }
+
     fn append(
         &self,
+
         name: &str,
         fp: &str,
         outcome: &str,
@@ -668,6 +688,7 @@ fn run_item(ctx: &Ctx, idx: usize, stop: &AtomicBool) -> Done {
         Outcome::Pass | Outcome::Flaky | Outcome::Findings | Outcome::Fail | Outcome::Timeout
     ) {
         ctx.append(&item.name, &fp, outcome.as_str(), attempt, secs, None);
+        ctx.write_hint(idx, &fp);
     }
     if matches!(outcome, Outcome::Pass | Outcome::Flaky | Outcome::Findings) {
         for &x in &ctx.covers_run[idx] {
@@ -676,6 +697,7 @@ fn run_item(ctx: &Ctx, idx: usize, stop: &AtomicBool) -> Done {
                 Ok(cfp) => {
                     if ctx.rehash(covered, ended).ok().as_ref() == Some(cfp) {
                         ctx.append(&covered.name, cfp, "covered", 1, 0.0, Some(&fp));
+                        ctx.write_hint(x, cfp);
                         Done::new(Outcome::Covered, Some(format!("by {}", item.key)))
                     } else {
                         Done::new(
@@ -694,18 +716,43 @@ fn run_item(ctx: &Ctx, idx: usize, stop: &AtomicBool) -> Done {
         secs,
         note,
         log: Some(log_path),
+        attempts: Some(attempt),
     }
 }
 
 /// One line of the result list.
 struct Line {
     outcome: Outcome,
+    /// Shown name: `<name>@<branch>` for a protected entry.
     name: String,
+    /// The name in the record.
+    check: String,
+    /// `local` or `protected`.
+    config: &'static str,
+    fp: Option<String>,
+    attempts: Option<u32>,
     secs: Option<f64>,
     note: Option<String>,
-    /// Kept for the failure excerpts.
-    #[allow(dead_code)]
     log: Option<PathBuf>,
+}
+
+impl Line {
+    fn of(item: &Item, outcome: Outcome) -> Line {
+        Line {
+            outcome,
+            name: item.key.clone(),
+            check: item.name.clone(),
+            config: match item.side {
+                Side::Local => "local",
+                Side::Protected => "protected",
+            },
+            fp: item.fp.as_ref().ok().cloned(),
+            attempts: None,
+            secs: None,
+            note: None,
+            log: None,
+        }
+    }
 }
 
 /// The one place that formats a result line.
@@ -817,15 +864,24 @@ fn prune_runs(wt_dir: &Path, keep: usize) {
     }
 }
 
-pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, String> {
-    if !args.files.is_empty() {
-        return Err("--files is not implemented yet".to_string());
-    }
-    let started = Instant::now();
+/// Everything `run` and `plan` need to decide what runs: the one selection.
+struct Prepared {
+    local: Config,
+    protected: Option<Config>,
+    fpr: Fingerprinter,
+    local_shared: Shared,
+    protected_shared: Option<Shared>,
+    items: Vec<Item>,
+    map: HashMap<(Side, String), usize>,
+    record: Record,
+    loaded: Loaded,
+    sel: Selection,
+}
+
+fn prepare(repo: &Repo, args: &RunArgs) -> Result<Prepared, String> {
     let local = config::load_for(repo)?;
     let branch = normalize_branch(&repo.root, &record::protected_branch(&repo.root)?)?;
     let protected = load_protected(&repo.root, &branch)?;
-    install_signal_handlers();
 
     let mut fpr = Fingerprinter::new(&repo.root, Source::Worktree)?;
     let local_shared = fpr.shared(&local)?;
@@ -847,6 +903,39 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
     let record = Record::open(&repo.root)?;
     let loaded = record.read()?;
     let sel = select(&items, &covers, args, &loaded)?;
+    Ok(Prepared {
+        local,
+        protected,
+        fpr,
+        local_shared,
+        protected_shared,
+        items,
+        map,
+        record,
+        loaded,
+        sel,
+    })
+}
+
+pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, String> {
+    if !args.files.is_empty() {
+        return Err("--files is not implemented yet".to_string());
+    }
+    let started = Instant::now();
+    install_signal_handlers();
+    let Prepared {
+        local,
+        protected,
+        mut fpr,
+        local_shared,
+        protected_shared,
+        items,
+        map,
+        record,
+        loaded: _,
+        sel,
+    } = prepare(repo, args)?;
+    let matchers = Matchers::new(&local.run.fail_patterns, &local.run.warn_patterns)?;
     let n_selected = sel.selected.iter().filter(|s| **s).count();
     let n_cached = sel.cached.iter().filter(|c| **c).count();
 
@@ -862,11 +951,15 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             );
             if SIGNALLED.load(Ordering::SeqCst) {
                 eprintln!("vouch: interrupted");
+                if opts.json {
+                    let v =
+                        output::json(None, "fail", 1, started.elapsed().as_secs_f64(), &[], &[]);
+                    println!("{v}");
+                }
                 return Ok(ExitCode::from(1));
             }
             if !ok {
-                eprintln!("vouch: precondition for {} failed: {cmd}", item.key);
-                return Ok(ExitCode::from(2));
+                return Err(format!("precondition for {} failed: {cmd}", item.key));
             }
         }
     }
@@ -874,6 +967,8 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
     let mut lines: Vec<Line> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut cancelled = false;
+    let mut header = String::new();
+    let mut shown_run: Option<String> = None;
 
     if n_selected > 0 {
         record.ensure_dir()?;
@@ -885,8 +980,21 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             .map_err(|e| format!("cannot create {}: {e}", run_dir.display()))?;
         // Marks the folder done on every way out, early returns included.
         let done_marker = DoneMarker(run_dir.clone());
-        if !opts.quiet {
-            println!("vouch: run {run_id}: {n_selected} selected, {n_cached} cached");
+        header = format!("vouch: run {run_id}: {n_selected} selected, {n_cached} cached");
+        shown_run = Some(run_id.clone());
+        if !opts.quiet && !opts.json {
+            println!("{header}");
+            let _ = std::io::stdout().flush();
+        }
+        let mut parts: Vec<Option<Parts>> = vec![None; items.len()];
+        for (i, item) in items.iter().enumerate() {
+            let shared = match item.side {
+                Side::Local => Some(&local_shared),
+                Side::Protected => protected_shared.as_ref(),
+            };
+            if let (true, true, Some(shared)) = (sel.selected[i], item.fp.is_ok(), shared) {
+                parts[i] = fpr.parts(shared, &item.check).ok();
+            }
         }
 
         // The entries the scheduler sees, with their references resolved:
@@ -968,6 +1076,7 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             wt: wt.clone(),
             run_dir: run_dir.clone(),
             covers_run,
+            parts,
             results: Mutex::new((0..items.len()).map(|_| None).collect()),
             errors: Mutex::new(Vec::new()),
         };
@@ -997,18 +1106,12 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
         for (i, item) in items.iter().enumerate() {
             if !sel.selected[i] {
                 if sel.cached[i] {
-                    lines.push(Line {
-                        outcome: Outcome::Cached,
-                        name: item.key.clone(),
-                        secs: None,
-                        note: None,
-                        log: None,
-                    });
+                    lines.push(Line::of(item, Outcome::Cached));
                 }
                 continue;
             }
-            let (outcome, secs, note, log) = match results[i].take() {
-                Some(d) => (d.outcome, Some(d.secs), d.note, d.log),
+            let (outcome, secs, note, log, attempts) = match results[i].take() {
+                Some(d) => (d.outcome, Some(d.secs), d.note, d.log, d.attempts),
                 None => {
                     // Not started: `not_run`, behind a failed predecessor or
                     // the cancel; a covered entry behind its covering one.
@@ -1026,7 +1129,7 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
                         }
                         (None, None) => (Outcome::NotRun, None),
                     };
-                    (o, None, n, None)
+                    (o, None, n, None, None)
                 }
             };
             let secs = if outcome == Outcome::NotRun {
@@ -1035,11 +1138,11 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
                 secs
             };
             lines.push(Line {
-                outcome,
-                name: item.key.clone(),
                 secs,
                 note,
                 log,
+                attempts,
+                ..Line::of(item, outcome)
             });
         }
 
@@ -1048,30 +1151,39 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
     } else {
         for (i, item) in items.iter().enumerate() {
             if sel.cached[i] {
-                lines.push(Line {
-                    outcome: Outcome::Cached,
-                    name: item.key.clone(),
-                    secs: None,
-                    note: None,
-                    log: None,
-                });
+                lines.push(Line::of(item, Outcome::Cached));
             }
         }
     }
 
     let total = started.elapsed().as_secs_f64();
     let (verdict_line, failed) = verdict(&lines, n_selected, cancelled, total);
-    if !opts.quiet && n_selected > 0 {
-        let width = lines.iter().map(|l| l.name.len()).max().unwrap_or(0);
-        for l in &lines {
-            println!("{}", format_line(l, width));
+    let any_findings = lines.iter().any(|l| l.outcome == Outcome::Findings);
+    let exit = u8::from(failed || any_findings);
+    if opts.json {
+        if let Some(e) = errors.first() {
+            return Err(e.clone());
         }
+        let shown = lines.as_slice();
+        let fixed = output::json(shown_run.as_deref(), "fail", exit, total, shown, &[])
+            .to_string()
+            .len();
+        let ex = output::excerpts(shown, &matchers, fixed);
+        let word = if failed { "fail" } else { "pass" };
+        let v = output::json(shown_run.as_deref(), word, exit, total, shown, &ex);
+        println!("{v}");
+        return Ok(ExitCode::from(exit));
     }
-    println!("{verdict_line}");
+    if opts.quiet || n_selected == 0 {
+        println!("{verdict_line}");
+    } else {
+        let fixed = header.len() + 1 + output::text(None, &lines, &[], &verdict_line).len();
+        let ex = output::excerpts(&lines, &matchers, fixed);
+        print!("{}", output::text(None, &lines, &ex, &verdict_line));
+    }
     if let Some(e) = errors.first() {
         eprintln!("vouch: {e}");
         return Ok(ExitCode::from(2));
     }
-    let any_findings = lines.iter().any(|l| l.outcome == Outcome::Findings);
-    Ok(ExitCode::from(u8::from(failed || any_findings)))
+    Ok(ExitCode::from(exit))
 }

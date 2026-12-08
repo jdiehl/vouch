@@ -35,19 +35,19 @@ Agents never change `example/` in place: they clone it to `/tmp/claude/vouch/exa
 
 Docs stay light in this project: one spec file, no area specs, no separate milestone files. This plan is the plan; increments are marked done in its tables. Technical debt is recorded only when it is critical (a wrong pass, a gate bypass, a lost or corrupt record), as a short list at the end of this file.
 
-- **I-S1 spec** — `docs-writer` (Sonnet) writes `docs/specs/vouch.md`, a few pages at most: the `vouch.toml` format with one full example, the fingerprint rule, the record and event-log locations and line formats, the exact output lines, the `--json` shape for `run`/`plan`/`status`, and the 10 acceptance scenarios as the acceptance checks. Short `RF-`/`RN-` IDs only where a test cites them. `docs-reviewer` (Opus) holds it against `docs/brief.md`, this plan's decisions and the command interface. It must be in place before I-07.
+- **I-S1 spec** — `docs-writer` (Sonnet) writes `docs/specs/vouch.md`, a few pages at most: the `vouch.toml` format with one full example, the fingerprint rule, the record and event-log locations and line formats, the exact output lines, the `--json` shape for `run`/`plan`/`status`, and the 10 acceptance scenarios as the acceptance checks. Short `RF-`/`RN-` IDs only where a test cites them. `docs-reviewer` (Opus) holds it against `docs/brief.md`, this plan's decisions and the command interface. It must be in place before I-07. — done
 
 ## Milestones (each increment: one branch, one worktree, Sonnet worker → Opus review → Sonnet merger)
 
 ### M1 — the runner (no gate yet)
 | ID | Increment | After |
 |---|---|---|
-| I-01 | Crate skeleton: `clap` CLI (`run`, `plan`, `status`, `hooks`), exit codes 0/1/2, `--dir <path>` accepted only as the last argument and for any repo with a `vouch.toml`, temp root under `$TMPDIR`; one integration test in a throwaway git repo | — |
-| I-02 | Config: TOML load, checks/global/env/version inputs, `manual`, `covers`, `findings_exit`, `require`, `timeout`; errors on unknown names, `after` cycles, warning on globs matching nothing | I-01 |
-| I-03 | Fingerprints: blob ids from index, dirty/untracked files, `ls-tree <commit>`; glob matching with `**` and `!`; env and version-command inputs; computed inputs | I-02 |
-| I-04 | Record: store next to the git common dir, atomic append, shared by worktrees; lookup by fingerprint | I-03 |
-| I-05 | Scheduler: parallel `jobs`/`auto`, `weight`, `after`, `not_with` (both ways), `exclusive`, `fail_fast`, "not run" propagation | I-02 |
-| I-06 | Execution: process groups, timeout and Ctrl-C kill, per-check log files with retention, re-hash after the run and discard on change | I-04, I-05 |
+| I-01 | Crate skeleton: `clap` CLI (`run`, `plan`, `status`, `hooks`), exit codes 0/1/2, `--dir <path>` accepted only as the last argument and for any repo with a `vouch.toml`, temp root under `$TMPDIR`; one integration test in a throwaway git repo — done | — |
+| I-02 | Config: TOML load, checks/global/env/version inputs, `manual`, `covers`, `findings_exit`, `require`, `timeout`; errors on unknown names, `after` cycles, warning on globs matching nothing — done | I-01 |
+| I-03 | Fingerprints: blob ids from index, dirty/untracked files, `ls-tree <commit>`; glob matching with `**` and `!`; env and version-command inputs; computed inputs — done | I-02 |
+| I-04 | Record: store next to the git common dir, atomic append, shared by worktrees; lookup by fingerprint — done | I-03 |
+| I-05 | Scheduler: parallel `jobs`/`auto`, `weight`, `after`, `not_with` (both ways), `exclusive`, `fail_fast`, "not run" propagation — done | I-02 |
+| I-06 | Execution: process groups, timeout and Ctrl-C kill, per-check log files with retention, re-hash after the run and discard on change — done | I-04, I-05 |
 | I-07 | Agent output: one line per check, failure excerpt (patterns + tail, ≤60 lines × 200 chars, <12 KB), warnings on pass, verdict line, `--json`; `plan` with reasons | I-06 |
 | I-07b | Agent queries: `plan --branch [--base]`, `which <path>`, `run --files`, `list`, `explain`, `log`, `last`, `config check` | I-07 |
 | I-07c | `vouch file <path>...` (per-file `on_file` checks for the after-edit hook) and `vouch init` | I-03 |
@@ -58,7 +58,7 @@ Docs stay light in this project: one spec file, no area specs, no separate miles
 |---|---|---|
 | I-09 | `status [<ref>]` from `ls-tree` fingerprints | M1 |
 | I-10 | `hooks install`: installed binary path, hooks written outside the branch; `reference-transaction` (fast-forward only, no merge commits, every gained commit passes, no deletion) and `pre-commit` (direct paths, staged content checked and recorded) | I-09 |
-| I-11 | Event log: JSONL, atomic concurrent append, gate decisions; reader command (`vouch events`) | I-04 |
+| I-11 | Event log: JSONL, atomic concurrent append, gate decisions; reader command (`vouch events`) — done | I-04 |
 | I-11b | `hooks status`/`uninstall`, `vouch doctor`, `vouch prune` | I-10 |
 | I-12 | Port the relevant cases of `example/scripts/test-gate` to Rust hook tests driving real `git` | I-10 |
 | I-13 | Record trust: documented deny rule; refuse a record it cannot trust, if feasible | I-10 |

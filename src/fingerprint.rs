@@ -87,6 +87,20 @@ pub struct Shared {
     global: Vec<u8>,
     env: Vec<u8>,
     versions: Vec<u8>,
+    global_map: BTreeMap<String, String>,
+    env_map: BTreeMap<String, String>,
+    versions_map: BTreeMap<String, String>,
+}
+
+/// The components of one fingerprint, for the plan's reasons. Values are
+/// digests or `<mode> <blob>`, never file content or environment values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Parts {
+    pub def: String,
+    pub files: BTreeMap<String, String>,
+    pub global: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    pub versions: BTreeMap<String, String>,
 }
 
 /// Computes fingerprints against one source; lists the files once.
@@ -572,22 +586,23 @@ impl Fingerprinter {
             .map(|e| (e.mode.clone(), e.blob.clone())))
     }
 
-    /// Encode the sorted triples of `paths` as list entries.
-    fn encode_files(&mut self, paths: &[String]) -> Result<Vec<u8>, String> {
+    /// The `<mode> <blob>` of each of `paths` that exists, by path.
+    fn file_map(&mut self, paths: &[String]) -> Result<BTreeMap<String, String>, String> {
         if self.is_worktree() {
             self.resolve_batch(paths);
         }
-        let mut found: BTreeMap<&str, Triple> = BTreeMap::new();
+        let mut found = BTreeMap::new();
         for p in paths {
-            if let Some(t) = self.lookup(p)? {
-                found.insert(p, t);
+            if let Some((mode, blob)) = self.lookup(p)? {
+                found.insert(p.clone(), format!("{mode} {blob}"));
             }
         }
-        let mut out = Vec::new();
-        for (p, (mode, blob)) in found {
-            entry(&mut out, format!("{mode} {blob} {p}").as_bytes());
-        }
-        Ok(out)
+        Ok(found)
+    }
+
+    /// Encode the sorted triples of `paths` as list entries.
+    fn encode_files(&mut self, paths: &[String]) -> Result<Vec<u8>, String> {
+        Ok(encode_map(&self.file_map(paths)?))
     }
 
     fn matching(&self, patterns: &[String]) -> Result<Vec<String>, String> {
@@ -603,8 +618,10 @@ impl Fingerprinter {
     /// The config-level inputs: `[global]`, `[env]`, `[versions]`.
     pub fn shared(&mut self, cfg: &Config) -> Result<Shared, String> {
         let paths = self.matching(&cfg.global.inputs)?;
-        let global = self.encode_files(&paths)?;
+        let global_map = self.file_map(&paths)?;
+        let global = encode_map(&global_map);
 
+        let mut env_map = BTreeMap::new();
         let mut env = Vec::new();
         let names: std::collections::BTreeSet<&String> = cfg.env.keys().collect();
         for name in names {
@@ -618,8 +635,10 @@ impl Fingerprinter {
                 None => e.extend_from_slice(format!("{name} unset").as_bytes()),
             }
             entry(&mut env, &e);
+            env_map.insert(name.clone(), digest_hex(&e));
         }
 
+        let mut versions_map = BTreeMap::new();
         let mut versions = Vec::new();
         for (name, cmd) in &cfg.versions {
             // Output and failure have different framing tags, so no output
@@ -640,11 +659,15 @@ impl Fingerprinter {
                 Status::Timeout => format!("version-fail {name} exit timeout").into_bytes(),
             };
             entry(&mut versions, &e);
+            versions_map.insert(name.clone(), digest_hex(&e));
         }
         Ok(Shared {
             global,
             env,
             versions,
+            global_map,
+            env_map,
+            versions_map,
         })
     }
 
@@ -749,6 +772,21 @@ impl Fingerprinter {
         Ok(hex(&Sha256::digest(&stream)))
     }
 
+    /// The components `check` hashes, from the same listing as `check`.
+    pub fn parts(&mut self, shared: &Shared, check: &Check) -> Result<Parts, String> {
+        let mut paths = self.matching(&check.inputs)?;
+        if let Some(cmd) = &check.computed {
+            paths.extend(self.computed_paths(cmd)?);
+        }
+        Ok(Parts {
+            def: digest_hex(definition(check).as_bytes()),
+            files: self.file_map(&paths)?,
+            global: shared.global_map.clone(),
+            env: shared.env_map.clone(),
+            versions: shared.versions_map.clone(),
+        })
+    }
+
     /// Fingerprints of all checks of `cfg`, in declaration order. An error of
     /// one check (a failing `computed`) is that check's result only.
     pub fn all(&mut self, cfg: &Config) -> Result<Vec<CheckFingerprint>, String> {
@@ -796,6 +834,19 @@ fn mark_intent_to_add(
         return Err("malformed git listing".to_string());
     }
     Ok(())
+}
+
+/// The list entries `<mode> <blob> <path>` of a file map, sorted by path.
+fn encode_map(map: &BTreeMap<String, String>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (p, mb) in map {
+        entry(&mut out, format!("{mb} {p}").as_bytes());
+    }
+    out
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
 }
 
 /// `<tag> <length> <bytes>\n`

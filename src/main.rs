@@ -4,8 +4,10 @@ mod cli;
 mod config;
 #[allow(dead_code)]
 mod events;
+mod excerpt;
 #[allow(dead_code)]
 mod fingerprint;
+mod hint;
 #[allow(dead_code)]
 mod process;
 #[allow(dead_code)]
@@ -126,12 +128,17 @@ fn main() -> ExitCode {
                     None
                 },
                 quiet: cli.quiet,
+                json: cli.json,
             };
             match run::run(&repo, &args, &opts) {
                 Ok(code) => code,
                 Err(msg) => fail(&msg),
             }
         }
+        Command::Plan(args) => match run::plan(&repo, &args, cli.json) {
+            Ok(code) => code,
+            Err(msg) => fail(&msg),
+        },
         Command::Config {
             action: ConfigCommand::Check,
         } => {
