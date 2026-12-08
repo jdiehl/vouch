@@ -11,7 +11,7 @@ mod process;
 #[allow(dead_code)]
 mod record;
 mod repo;
-// Used by the run command once the executor exists.
+mod run;
 #[allow(dead_code)]
 mod scheduler;
 
@@ -114,14 +114,22 @@ fn main() -> ExitCode {
         Err(msg) => return fail(&msg),
     };
     match command {
-        Command::Run(_) => {
-            if let Err(msg) = config::load_for(&repo) {
-                return fail(&msg);
+        Command::Run(args) => {
+            let opts = run::Options {
+                jobs: cli.jobs,
+                fail_fast: if cli.fail_fast {
+                    Some(true)
+                } else if cli.no_fail_fast {
+                    Some(false)
+                } else {
+                    None
+                },
+                quiet: cli.quiet,
+            };
+            match run::run(&repo, &args, &opts) {
+                Ok(code) => code,
+                Err(msg) => fail(&msg),
             }
-            if !cli.quiet {
-                println!("vouch: no checks configured");
-            }
-            ExitCode::SUCCESS
         }
         Command::Config {
             action: ConfigCommand::Check,

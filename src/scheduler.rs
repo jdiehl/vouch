@@ -28,6 +28,22 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// The name used in the record, the events and the text output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Pass => "pass",
+            Outcome::Flaky => "flaky",
+            Outcome::Findings => "findings",
+            Outcome::Fail => "fail",
+            Outcome::Timeout => "timeout",
+            Outcome::Discarded => "discarded",
+            Outcome::NotRun => "not_run",
+            Outcome::Killed => "killed",
+            Outcome::Covered => "covered",
+            Outcome::Cached => "cached",
+        }
+    }
+
     /// A predecessor with this outcome makes its `after` dependents `not_run`.
     /// `findings` does not.
     pub fn blocks_dependents(self) -> bool {

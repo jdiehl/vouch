@@ -38,7 +38,7 @@ fn dir_last_works_from_another_cwd() {
         .arg(r.path())
         .assert()
         .success()
-        .stdout(predicate::str::contains("no checks configured"));
+        .stdout(predicate::str::contains("nothing to run"));
 }
 
 #[test]
@@ -180,7 +180,8 @@ fn files_then_dir_accepted() {
         .args(["run", "--files", "a", "--dir"])
         .arg(r.path())
         .assert()
-        .success();
+        .code(2)
+        .stderr(predicate::str::contains("--files is not implemented yet"));
 }
 
 #[test]
@@ -264,7 +265,7 @@ fn top_level_run_options_work_without_run() {
         .arg(r.path())
         .assert()
         .success()
-        .stdout(predicate::str::contains("no checks configured"));
+        .stdout(predicate::str::contains("nothing to run"));
 }
 
 #[test]

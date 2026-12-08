@@ -159,6 +159,33 @@ pub fn record_dir_for_git_dir(git_dir: &Path) -> Result<PathBuf, String> {
     record_dir_in(&cwd, &cwd.join(printed))
 }
 
+/// The protected branch: `vouch.branch` of the common config file (read as
+/// `vouch.recordDir` is), default `main`.
+pub fn protected_branch(work_dir: &Path) -> Result<String, String> {
+    let out = repo::git(work_dir)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("{} is not in a git repository", work_dir.display()));
+    }
+    let printed = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    let common = work_dir.join(printed);
+    let cfg = repo::git(work_dir)
+        .arg("config")
+        .arg("--file")
+        .arg(common.join("config"))
+        .args(["--get", "vouch.branch"])
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    let value = String::from_utf8_lossy(&cfg.stdout).trim_end().to_string();
+    Ok(if cfg.status.success() && !value.is_empty() {
+        value
+    } else {
+        "main".to_string()
+    })
+}
+
 fn record_dir_in(work_dir: &Path, common: &Path) -> Result<PathBuf, String> {
     let cfg = repo::git(work_dir)
         .arg("config")

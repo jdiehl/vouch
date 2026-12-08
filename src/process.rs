@@ -5,6 +5,7 @@ use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -115,9 +116,9 @@ fn run_sh_in(
     let out = child.stdout.take().map(Capture::start);
     let err = child.stderr.take().map(Capture::start);
 
-    let status = wait_leader(&mut child, pgid, timeout);
+    let status = wait_leader(&mut child, pgid, timeout, None);
     registry.remove(pgid);
-    let status = status?;
+    let (status, _) = status?;
     // The leader is gone; nothing it started may stay.
     signal_group(pgid, libc::SIGKILL);
     Ok(Output {
@@ -134,22 +135,78 @@ fn signal_group(pgid: libc::pid_t, sig: libc::c_int) {
     }
 }
 
-fn wait_leader(child: &mut Child, pgid: libc::pid_t, timeout: Duration) -> Result<Status, String> {
+/// Kills the group when dropped, also when the caller unwinds, and takes it
+/// off the registry.
+struct GroupGuard {
+    pgid: libc::pid_t,
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        LIVE.remove(self.pgid);
+        signal_group(self.pgid, libc::SIGKILL);
+    }
+}
+
+/// `sh -c script` in `cwd` with stdin `/dev/null` and stdout and stderr both
+/// written to `log` (the caller's environment, minus git's redirections).
+/// Returns how it ended and whether `stop` made it end: once `stop` is true
+/// the group gets SIGTERM, SIGKILL after [`KILL_GRACE`]. The group is dead
+/// when this returns, also when the caller unwinds.
+pub fn run_logged(
+    script: &str,
+    cwd: &Path,
+    log: std::fs::File,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<(Status, bool), String> {
+    let log2 = log
+        .try_clone()
+        .map_err(|e| format!("cannot use the log file: {e}"))?;
+    let mut cmd = Command::new("sh");
+    clear_git_env(&mut cmd);
+    cmd.arg("-c")
+        .arg(script)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log2))
+        .process_group(0);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run sh: {e}"))?;
+    let pgid = child.id() as libc::pid_t;
+    LIVE.add(pgid);
+    let _guard = GroupGuard { pgid };
+    wait_leader(&mut child, pgid, timeout, Some(stop))
+}
+
+fn wait_leader(
+    child: &mut Child,
+    pgid: libc::pid_t,
+    timeout: Duration,
+    stop: Option<&AtomicBool>,
+) -> Result<(Status, bool), String> {
     let start = Instant::now();
     let mut term_at: Option<Instant> = None;
+    let mut stopped = false;
     loop {
         match child.try_wait() {
             Ok(Some(st)) => {
-                return Ok(if term_at.is_some() {
+                let status = if term_at.is_some() && !stopped {
                     Status::Timeout
                 } else if let Some(c) = st.code() {
                     Status::Exit(c)
                 } else {
                     Status::Signal(st.signal().unwrap_or(0))
-                });
+                };
+                return Ok((status, stopped));
             }
             Ok(None) => {}
             Err(e) => return Err(format!("cannot wait for sh: {e}")),
+        }
+        if term_at.is_none() && stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+            signal_group(pgid, libc::SIGTERM);
+            term_at = Some(Instant::now());
+            stopped = true;
         }
         match term_at {
             None if start.elapsed() > timeout => {

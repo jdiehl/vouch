@@ -1,0 +1,1026 @@
+//! `vouch run`: selection, preconditions, execution and the text output.
+
+use crate::cli::RunArgs;
+use crate::config::{self, Check, Config};
+use crate::fingerprint::{Fingerprinter, Shared, Source};
+use crate::process::{self, Status};
+use crate::record::{self, Entry as RecordEntry, Loaded, Record};
+use crate::repo::{git, Repo};
+use crate::scheduler::{self, Outcome, Resolved};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Time a `require` command may take.
+const REQUIRE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// What the command line says besides the run arguments.
+pub struct Options {
+    pub jobs: Option<usize>,
+    /// `Some` when `--fail-fast` or `--no-fail-fast` was given.
+    pub fail_fast: Option<bool>,
+    pub quiet: bool,
+}
+
+/// Set by the signal handler (SIGINT, SIGTERM): the run is cancelled.
+static SIGNALLED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    SIGNALLED.store(true, Ordering::SeqCst);
+}
+
+/// Handle SIGINT and SIGTERM: the scheduler sees the flag and cancels; the
+/// watcher signals the live groups at once and kills what is left after the
+/// grace period.
+fn install_signal_handlers() {
+    // SAFETY: the handler only stores into an atomic.
+    unsafe {
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
+    std::thread::spawn(|| {
+        while !SIGNALLED.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        process::terminate_all();
+        std::thread::sleep(process::KILL_GRACE);
+        process::kill_all();
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Side {
+    Local,
+    Protected,
+}
+
+impl Side {
+    fn index(self) -> usize {
+        match self {
+            Side::Local => 0,
+            Side::Protected => 1,
+        }
+    }
+}
+
+/// One check of one config (or of both, collapsed).
+struct Item {
+    /// Shown name: `<name>`, or `<name>@<branch>` for a protected entry.
+    key: String,
+    /// The name in the record.
+    name: String,
+    side: Side,
+    check: Check,
+    /// `require` commands, in the order they run.
+    requires: Vec<String>,
+    fp: Result<String, String>,
+}
+
+impl Item {
+    fn has_command(&self) -> bool {
+        self.check.run.is_some()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The first 12 hex characters of the SHA-256 of the top directory.
+fn worktree_id(root: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    sha256_hex(root.as_os_str().as_bytes())[..12].to_string()
+}
+
+/// `r-<UTC yyyymmddThhmmss>-<6 hex>`.
+fn new_run_id(root: &Path) -> String {
+    let ts = record::now_ts();
+    let stamp: String = ts
+        .chars()
+        .take(19)
+        .filter(|c| c.is_ascii_digit() || *c == 'T')
+        .collect();
+    let seed = format!(
+        "{}:{}:{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        root.display()
+    );
+    format!("r-{stamp}-{}", &sha256_hex(seed.as_bytes())[..6])
+}
+
+/// The protected branch as a short name: one leading `refs/heads/` is
+/// stripped and the result must be a valid branch name.
+fn normalize_branch(root: &Path, raw: &str) -> Result<String, String> {
+    let name = raw.strip_prefix("refs/heads/").unwrap_or(raw);
+    let bad = || format!("invalid vouch.branch: {raw}");
+    if name.is_empty() || name.starts_with('-') {
+        return Err(bad());
+    }
+    let o = git(root)
+        .args(["check-ref-format", &format!("refs/heads/{name}")])
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if o.status.success() {
+        Ok(name.to_string())
+    } else {
+        Err(bad())
+    }
+}
+
+/// The config of the protected tip; `None` when the branch or the file does
+/// not exist.
+fn load_protected(root: &Path, branch: &str) -> Result<Option<Config>, String> {
+    let full = format!("refs/heads/{branch}");
+    let run_git = |args: &[&str]| {
+        git(root)
+            .args(args)
+            .output()
+            .map_err(|e| format!("cannot run git: {e}"))
+    };
+    // A missing branch or a branch without the file means no protected
+    // config; any other git failure is an error.
+    let o = run_git(&["rev-parse", "--verify", "-q", &format!("{full}^{{commit}}")])?;
+    match o.status.code() {
+        Some(0) => {}
+        Some(1) => return Ok(None),
+        _ => return Err(format!("cannot read branch {branch}")),
+    }
+    let o = run_git(&["ls-tree", "-z", "--name-only", &full, "--", "vouch.toml"])?;
+    if !o.status.success() {
+        return Err(format!("cannot read vouch.toml on {branch}"));
+    }
+    if o.stdout.is_empty() {
+        return Ok(None);
+    }
+    let out = run_git(&["show", &format!("{full}:vouch.toml")])?;
+    if !out.status.success() {
+        return Err(format!("cannot read vouch.toml on {branch}"));
+    }
+    let text = String::from_utf8(out.stdout)
+        .map_err(|_| format!("vouch.toml on {branch}: not valid UTF-8"))?;
+    Config::parse(&text)
+        .map(Some)
+        .map_err(|m| format!("vouch.toml on {branch}: {m}"))
+}
+
+type Fingerprints = HashMap<String, Result<String, String>>;
+
+fn fingerprints(fpr: &mut Fingerprinter, cfg: &Config, shared: &Shared) -> Fingerprints {
+    cfg.check
+        .iter()
+        .map(|(n, c)| (n.clone(), fpr.check(shared, c)))
+        .collect()
+}
+
+fn covers_set(c: &Check) -> BTreeSet<&str> {
+    c.covers.iter().map(String::as_str).collect()
+}
+
+/// The names of the checks of `cfg` that cover `name`.
+fn coverers<'a>(cfg: &'a Config, name: &str) -> BTreeSet<&'a str> {
+    cfg.check
+        .iter()
+        .filter(|(n, c)| n.as_str() != name && c.covers.iter().any(|x| x == name))
+        .map(|(n, _)| n.as_str())
+        .collect()
+}
+
+/// The entries of both configs: the local checks in declaration order, then
+/// the protected ones that did not collapse into a local one.
+fn build_items(
+    local: &Config,
+    protected: Option<&Config>,
+    branch: &str,
+    local_fps: &Fingerprints,
+    protected_fps: Option<&Fingerprints>,
+) -> (Vec<Item>, HashMap<(Side, String), usize>) {
+    let mut items: Vec<Item> = Vec::new();
+    let mut map: HashMap<(Side, String), usize> = HashMap::new();
+    // Equal definitions collapse, but never next to a covering check that
+    // does not collapse too: coverage is accepted within one side.
+    let mut collapsed: HashSet<&str> = HashSet::new();
+    if let (Some(p), Some(pfps)) = (protected, protected_fps) {
+        for (name, c) in &local.check {
+            if let Some(pc) = p.check.get(name) {
+                if pfps[name] == local_fps[name]
+                    && pc.manual == c.manual
+                    && covers_set(pc) == covers_set(c)
+                    && coverers(p, name) == coverers(local, name)
+                {
+                    collapsed.insert(name.as_str());
+                }
+            }
+        }
+        loop {
+            let gone: Vec<&str> = collapsed
+                .iter()
+                .copied()
+                .filter(|n| coverers(local, n).iter().any(|y| !collapsed.contains(y)))
+                .collect();
+            if gone.is_empty() {
+                break;
+            }
+            for n in gone {
+                collapsed.remove(n);
+            }
+        }
+    }
+    for (name, c) in &local.check {
+        let idx = items.len();
+        let mut check = c.clone();
+        let mut requires: Vec<String> = c.require.iter().cloned().collect();
+        if let Some(p) = protected {
+            if let Some(pc) = p.check.get(name) {
+                if collapsed.contains(name.as_str()) {
+                    if pc.timeout_dur < check.timeout_dur {
+                        check.timeout_dur = pc.timeout_dur;
+                        check.timeout = pc.timeout.clone();
+                    }
+                    if let Some(r) = &pc.require {
+                        if !requires.contains(r) {
+                            requires.push(r.clone());
+                        }
+                    }
+                    map.insert((Side::Protected, name.clone()), idx);
+                }
+            }
+        }
+        map.insert((Side::Local, name.clone()), idx);
+        items.push(Item {
+            key: name.clone(),
+            name: name.clone(),
+            side: Side::Local,
+            check,
+            requires,
+            fp: local_fps[name].clone(),
+        });
+    }
+    if let (Some(p), Some(pfps)) = (protected, protected_fps) {
+        for (name, c) in &p.check {
+            if collapsed.contains(name.as_str()) {
+                continue;
+            }
+            map.insert((Side::Protected, name.clone()), items.len());
+            items.push(Item {
+                key: format!("{name}@{branch}"),
+                name: name.clone(),
+                side: Side::Protected,
+                check: c.clone(),
+                requires: c.require.iter().cloned().collect(),
+                fp: pfps[name].clone(),
+            });
+        }
+    }
+    (items, map)
+}
+
+/// Indices of the items that `covers` names, per covering item.
+fn covers_of(items: &[Item], map: &HashMap<(Side, String), usize>) -> Vec<Vec<usize>> {
+    items
+        .iter()
+        .map(|y| {
+            y.check
+                .covers
+                .iter()
+                .filter_map(|n| map.get(&(y.side, n.clone())).copied())
+                .collect()
+        })
+        .collect()
+}
+
+struct Selection {
+    selected: Vec<bool>,
+    /// Selected and runs its own command.
+    runs: Vec<bool>,
+    /// Selected and covered by the running item.
+    cover_by: Vec<Option<usize>>,
+    /// Smart run only: an entry with a pass for its fingerprint.
+    cached: Vec<bool>,
+}
+
+fn select(
+    items: &[Item],
+    covers: &[Vec<usize>],
+    args: &RunArgs,
+    loaded: &Loaded,
+) -> Result<Selection, String> {
+    let n = items.len();
+    let smart = !args.all && args.only.is_empty();
+    // Entries that cover entry `x`.
+    let mut coverers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (y, xs) in covers.iter().enumerate() {
+        for &x in xs {
+            if x != y {
+                coverers[x].push(y);
+            }
+        }
+    }
+    let has_pass = |x: usize| -> bool {
+        let item = &items[x];
+        let Ok(fp) = &item.fp else { return false };
+        loaded.has_pass(&item.name, fp, &|by| {
+            coverers[x].iter().any(|&y| {
+                items[y].fp.as_ref().is_ok_and(|f| f == by)
+                    && loaded.has_direct_pass(&items[y].name, by)
+            })
+        })
+    };
+    let mut cached = vec![false; n];
+    let mut selected = vec![false; n];
+    if args.all {
+        for (i, item) in items.iter().enumerate() {
+            selected[i] = item.has_command();
+        }
+    } else if !args.only.is_empty() {
+        for name in &args.only {
+            let mut found = false;
+            for (i, item) in items.iter().enumerate() {
+                if item.key == *name || item.name == *name {
+                    found = true;
+                    if !item.has_command() {
+                        return Err(format!("check {name} has no run command"));
+                    }
+                    selected[i] = true;
+                }
+            }
+            if !found {
+                return Err(format!("unknown check {name}"));
+            }
+        }
+    } else {
+        for (i, item) in items.iter().enumerate() {
+            if !item.has_command() {
+                continue;
+            }
+            cached[i] = has_pass(i);
+            selected[i] = !item.check.manual && !cached[i];
+        }
+    }
+    if !smart {
+        cached = vec![false; n];
+    }
+
+    // Of two selected entries where one covers the other only the covering
+    // one runs. Coverage does not chain: an entry that is itself covered
+    // does not cover.
+    let mut runs = vec![false; n];
+    let mut cover_by = vec![None; n];
+    let mut decided = vec![false; n];
+    loop {
+        let mut progress = false;
+        for x in 0..n {
+            if !selected[x] || decided[x] {
+                continue;
+            }
+            let ys: Vec<usize> = coverers[x]
+                .iter()
+                .copied()
+                .filter(|&y| selected[y])
+                .collect();
+            if ys.iter().all(|&y| decided[y]) {
+                if let Some(&y) = ys.iter().find(|&&y| runs[y]) {
+                    cover_by[x] = Some(y);
+                } else {
+                    runs[x] = true;
+                }
+                decided[x] = true;
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    for x in 0..n {
+        if selected[x] && !decided[x] {
+            runs[x] = true;
+        }
+    }
+    Ok(Selection {
+        selected,
+        runs,
+        cover_by,
+        cached,
+    })
+}
+
+struct FpState {
+    fpr: Fingerprinter,
+    shared: [Option<Shared>; 2],
+    /// When the latest listing of the work tree started.
+    listed_at: Option<Instant>,
+    /// When the shared part of each side was last computed (from a listing
+    /// no older than `listed_at`).
+    shared_at: [Option<Instant>; 2],
+}
+
+/// How an item ended.
+struct Done {
+    outcome: Outcome,
+    secs: f64,
+    note: Option<String>,
+    log: Option<PathBuf>,
+}
+
+impl Done {
+    fn new(outcome: Outcome, note: Option<String>) -> Done {
+        Done {
+            outcome,
+            secs: 0.0,
+            note,
+            log: None,
+        }
+    }
+}
+
+struct Ctx<'a> {
+    root: &'a Path,
+    items: &'a [Item],
+    cfgs: [Option<&'a Config>; 2],
+    fp: Mutex<FpState>,
+    record: &'a Record,
+    run_id: String,
+    wt: String,
+    run_dir: PathBuf,
+    /// For a running item, the items it covers in this run.
+    covers_run: Vec<Vec<usize>>,
+    results: Mutex<Vec<Option<Done>>>,
+    errors: Mutex<Vec<String>>,
+}
+
+impl Ctx<'_> {
+    /// The fingerprint of `item` from the work tree as it is after `ended`.
+    /// A listing and a shared part that started after `ended` are reused, so
+    /// checks that end close together share one refresh.
+    fn rehash(&self, item: &Item, ended: Instant) -> Result<String, String> {
+        let s = item.side.index();
+        let cfg = self.cfgs[s].ok_or("no config")?;
+        let mut guard = lock(&self.fp);
+        let st = &mut *guard;
+        if !st.listed_at.is_some_and(|l| l > ended) {
+            let started = Instant::now();
+            st.fpr.relist()?;
+            st.listed_at = Some(started);
+            st.shared_at = [None, None];
+        }
+        if !st.shared_at[s].is_some_and(|a| a > ended) {
+            let started = Instant::now();
+            st.shared[s] = Some(st.fpr.shared(cfg)?);
+            st.shared_at[s] = Some(started);
+        }
+        let shared = st.shared[s].as_ref().ok_or("no shared fingerprint")?;
+        st.fpr.check(shared, &item.check)
+    }
+
+    fn append(
+        &self,
+        name: &str,
+        fp: &str,
+        outcome: &str,
+        attempts: u32,
+        secs: f64,
+        by: Option<&str>,
+    ) {
+        let mut e = RecordEntry::new(name, fp, outcome);
+        e.attempts = attempts;
+        e.secs = secs;
+        e.run = self.run_id.clone();
+        e.wt = self.wt.clone();
+        e.by = by.map(str::to_string);
+        if let Err(msg) = self.record.append(&e) {
+            lock(&self.errors).push(msg);
+        }
+    }
+}
+
+fn safe_name(key: &str) -> String {
+    key.replace('/', "_")
+}
+
+/// Run one item to the end of its attempts, re-hash, record.
+fn run_item(ctx: &Ctx, idx: usize, stop: &AtomicBool) -> Done {
+    let item = &ctx.items[idx];
+    let fp = match &item.fp {
+        Ok(f) => f.clone(),
+        Err(e) => return Done::new(Outcome::Fail, Some(e.clone())),
+    };
+    let cmd = item.check.run.clone().unwrap_or_default();
+    let log_path = ctx.run_dir.join(format!("{}.log", safe_name(&item.key)));
+    let mut log = match File::create(&log_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return Done::new(
+                Outcome::Fail,
+                Some(format!("cannot create {}: {e}", log_path.display())),
+            )
+        }
+    };
+    let _ = writeln!(log, "# vouch: {cmd}");
+    let start = Instant::now();
+    let max_attempts = 1 + item.check.retries;
+    let mut attempt = 0u32;
+    let (mut outcome, mut note);
+    loop {
+        attempt += 1;
+        if attempt >= 2 {
+            let _ = writeln!(log, "# vouch: attempt {attempt}");
+        }
+        let ran = log
+            .try_clone()
+            .map_err(|e| format!("cannot use the log file: {e}"))
+            .and_then(|l| process::run_logged(&cmd, ctx.root, l, item.check.timeout_dur, stop));
+        let (status, stopped) = match ran {
+            Ok(r) => r,
+            Err(e) => {
+                outcome = Outcome::Fail;
+                note = Some(e);
+                break;
+            }
+        };
+        // After Ctrl-C nothing counts, whatever the group exited with (a
+        // trap can turn the signal into exit 0). A group that got the signal
+        // from the watcher before this thread saw the stop flag ends with a
+        // signal and not as `stopped`.
+        if stopped
+            || SIGNALLED.load(Ordering::SeqCst)
+            || (stop.load(Ordering::SeqCst) && status != Status::Exit(0))
+        {
+            outcome = Outcome::Killed;
+            note = None;
+            break;
+        }
+        match status {
+            Status::Exit(0) => {
+                if attempt >= 2 {
+                    outcome = Outcome::Flaky;
+                    note = Some(format!("passed on attempt {attempt}"));
+                } else {
+                    outcome = Outcome::Pass;
+                    note = None;
+                }
+                break;
+            }
+            Status::Exit(c) if item.check.findings_exit == Some(i64::from(c)) => {
+                outcome = Outcome::Findings;
+                note = Some(format!("exit {c}"));
+                break;
+            }
+            Status::Timeout => {
+                outcome = Outcome::Timeout;
+                note = Some(format!("after {}", item.check.timeout));
+                break;
+            }
+            Status::Exit(c) => {
+                outcome = Outcome::Fail;
+                note = Some(format!("exit {c}"));
+            }
+            Status::Signal(n) => {
+                outcome = Outcome::Fail;
+                note = Some(format!("signal {n}"));
+            }
+        }
+        if attempt >= max_attempts {
+            break;
+        }
+    }
+    let ended = Instant::now();
+    let secs = start.elapsed().as_secs_f64();
+
+    if matches!(
+        outcome,
+        Outcome::Pass | Outcome::Flaky | Outcome::Findings | Outcome::Fail | Outcome::Timeout
+    ) && ctx.rehash(item, ended).ok().as_ref() != Some(&fp)
+    {
+        outcome = Outcome::Discarded;
+        note = Some("inputs changed during the run".to_string());
+    }
+    if matches!(
+        outcome,
+        Outcome::Pass | Outcome::Flaky | Outcome::Findings | Outcome::Fail | Outcome::Timeout
+    ) {
+        ctx.append(&item.name, &fp, outcome.as_str(), attempt, secs, None);
+    }
+    if matches!(outcome, Outcome::Pass | Outcome::Flaky | Outcome::Findings) {
+        for &x in &ctx.covers_run[idx] {
+            let covered = &ctx.items[x];
+            let d = match &covered.fp {
+                Ok(cfp) => {
+                    if ctx.rehash(covered, ended).ok().as_ref() == Some(cfp) {
+                        ctx.append(&covered.name, cfp, "covered", 1, 0.0, Some(&fp));
+                        Done::new(Outcome::Covered, Some(format!("by {}", item.key)))
+                    } else {
+                        Done::new(
+                            Outcome::Discarded,
+                            Some("inputs changed during the run".to_string()),
+                        )
+                    }
+                }
+                Err(e) => Done::new(Outcome::Fail, Some(e.clone())),
+            };
+            lock(&ctx.results)[x] = Some(d);
+        }
+    }
+    Done {
+        outcome,
+        secs,
+        note,
+        log: Some(log_path),
+    }
+}
+
+/// One line of the result list.
+struct Line {
+    outcome: Outcome,
+    name: String,
+    secs: Option<f64>,
+    note: Option<String>,
+    /// Kept for the failure excerpts.
+    #[allow(dead_code)]
+    log: Option<PathBuf>,
+}
+
+/// The one place that formats a result line.
+fn format_line(l: &Line, name_width: usize) -> String {
+    let secs = l
+        .secs
+        .map_or_else(|| "-".to_string(), |s| format!("{s:.1}s"));
+    let mut s = format!(
+        "{:<9} {:<w$} {secs}",
+        l.outcome.as_str(),
+        l.name,
+        w = name_width
+    );
+    if let Some(n) = &l.note {
+        s.push_str("   ");
+        s.push_str(n);
+    }
+    s
+}
+
+const COUNT_ORDER: [Outcome; 10] = [
+    Outcome::Fail,
+    Outcome::Timeout,
+    Outcome::Discarded,
+    Outcome::Killed,
+    Outcome::Findings,
+    Outcome::NotRun,
+    Outcome::Flaky,
+    Outcome::Pass,
+    Outcome::Covered,
+    Outcome::Cached,
+];
+
+/// The verdict line and whether the verdict is `fail`.
+fn verdict(lines: &[Line], selected: usize, cancelled: bool, secs: f64) -> (String, bool) {
+    let count = |o: Outcome| lines.iter().filter(|l| l.outcome == o).count();
+    if selected == 0 && !cancelled {
+        return (
+            format!(
+                "vouch: pass: nothing to run, {} cached ({secs:.1}s)",
+                count(Outcome::Cached)
+            ),
+            false,
+        );
+    }
+    let mut parts = Vec::new();
+    for o in COUNT_ORDER {
+        let n = count(o);
+        if n == 0 {
+            continue;
+        }
+        let mut p = format!("{n} {}", o.as_str());
+        if matches!(
+            o,
+            Outcome::Fail
+                | Outcome::Timeout
+                | Outcome::Discarded
+                | Outcome::Killed
+                | Outcome::Findings
+        ) {
+            let names: Vec<&str> = lines
+                .iter()
+                .filter(|l| l.outcome == o)
+                .map(|l| l.name.as_str())
+                .collect();
+            p.push_str(&format!(" ({})", names.join(", ")));
+        }
+        parts.push(p);
+    }
+    let failed = cancelled
+        || [
+            Outcome::Fail,
+            Outcome::Timeout,
+            Outcome::Discarded,
+            Outcome::Killed,
+        ]
+        .iter()
+        .any(|o| count(*o) > 0);
+    let word = if failed { "fail" } else { "pass" };
+    (
+        format!("vouch: {word}: {} ({secs:.1}s)", parts.join(", ")),
+        failed,
+    )
+}
+
+struct DoneMarker(PathBuf);
+
+impl Drop for DoneMarker {
+    fn drop(&mut self) {
+        let _ = File::create(self.0.join("done"));
+    }
+}
+
+/// Keep the newest `keep` run folders with a `done` marker; folders without
+/// one are never deleted.
+fn prune_runs(wt_dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(wt_dir) else {
+        return;
+    };
+    let mut done: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.join("done").is_file())
+        .collect();
+    done.sort();
+    let excess = done.len().saturating_sub(keep);
+    for p in done.into_iter().take(excess) {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}
+
+pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, String> {
+    if !args.files.is_empty() {
+        return Err("--files is not implemented yet".to_string());
+    }
+    let started = Instant::now();
+    let local = config::load_for(repo)?;
+    let branch = normalize_branch(&repo.root, &record::protected_branch(&repo.root)?)?;
+    let protected = load_protected(&repo.root, &branch)?;
+    install_signal_handlers();
+
+    let mut fpr = Fingerprinter::new(&repo.root, Source::Worktree)?;
+    let local_shared = fpr.shared(&local)?;
+    let protected_shared = protected.as_ref().map(|c| fpr.shared(c)).transpose()?;
+    let local_fps = fingerprints(&mut fpr, &local, &local_shared);
+    let protected_fps = match (&protected, &protected_shared) {
+        (Some(c), Some(s)) => Some(fingerprints(&mut fpr, c, s)),
+        _ => None,
+    };
+    let (items, map) = build_items(
+        &local,
+        protected.as_ref(),
+        &branch,
+        &local_fps,
+        protected_fps.as_ref(),
+    );
+    let covers = covers_of(&items, &map);
+
+    let record = Record::open(&repo.root)?;
+    let loaded = record.read()?;
+    let sel = select(&items, &covers, args, &loaded)?;
+    let n_selected = sel.selected.iter().filter(|s| **s).count();
+    let n_cached = sel.cached.iter().filter(|c| **c).count();
+
+    // Preconditions of every entry that will run, in declaration order.
+    for (i, item) in items.iter().enumerate() {
+        if !sel.runs[i] || item.fp.is_err() {
+            continue;
+        }
+        for cmd in &item.requires {
+            let ok = matches!(
+                process::run_sh(cmd, &repo.root, REQUIRE_TIMEOUT, true),
+                Ok(o) if o.status == Status::Exit(0)
+            );
+            if SIGNALLED.load(Ordering::SeqCst) {
+                eprintln!("vouch: interrupted");
+                return Ok(ExitCode::from(1));
+            }
+            if !ok {
+                eprintln!("vouch: precondition for {} failed: {cmd}", item.key);
+                return Ok(ExitCode::from(2));
+            }
+        }
+    }
+
+    let mut lines: Vec<Line> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut cancelled = false;
+
+    if n_selected > 0 {
+        record.ensure_dir()?;
+        let wt = worktree_id(&repo.root);
+        let run_id = new_run_id(&repo.root);
+        let wt_dir = record.dir().join("logs").join(&wt);
+        let run_dir = wt_dir.join(&run_id);
+        std::fs::create_dir_all(&run_dir)
+            .map_err(|e| format!("cannot create {}: {e}", run_dir.display()))?;
+        // Marks the folder done on every way out, early returns included.
+        let done_marker = DoneMarker(run_dir.clone());
+        if !opts.quiet {
+            println!("vouch: run {run_id}: {n_selected} selected, {n_cached} cached");
+        }
+
+        // The entries the scheduler sees, with their references resolved:
+        // the ones that run and, behind their covering entry, the covered
+        // ones (they end at once with what the covering entry made of them),
+        // so that an `after` on a covered entry waits for it and follows it.
+        let run_idx: Vec<usize> = (0..items.len())
+            .filter(|&i| sel.runs[i] || (sel.selected[i] && sel.cover_by[i].is_some()))
+            .collect();
+        let pos: HashMap<usize, usize> = run_idx.iter().enumerate().map(|(p, &i)| (i, p)).collect();
+        let mut entries = Vec::new();
+        for &i in &run_idx {
+            let item = &items[i];
+            if !sel.runs[i] {
+                let y = sel.cover_by[i].and_then(|y| pos.get(&y)).copied();
+                entries.push(scheduler::Entry {
+                    name: item.key.clone(),
+                    after: y.into_iter().collect(),
+                    not_with: Vec::new(),
+                    exclusive: false,
+                    weight: 1,
+                });
+                continue;
+            }
+            let me = pos[&i];
+            let resolve = |n: &str, for_after: bool| match map.get(&(item.side, n.to_string())) {
+                None => Resolved::Unknown,
+                Some(&j) if !sel.selected[j] => Resolved::NotSelected,
+                Some(&j) if sel.runs[j] => Resolved::Selected(pos[&j]),
+                // A covered entry: `after` waits for it (unless this entry
+                // is the one covering it), `not_with` means its coverer.
+                Some(&j) => match sel.cover_by[j] {
+                    Some(y) if for_after && y == i => Resolved::NotSelected,
+                    Some(_) if for_after => Resolved::Selected(pos[&j]),
+                    Some(y) => Resolved::Selected(pos[&y]),
+                    None => Resolved::NotSelected,
+                },
+            };
+            let after: Vec<usize> =
+                scheduler::resolve_refs(&item.check.after, |n| resolve(n, true))
+                    .map_err(|e| format!("check {}: {e}", item.key))?
+                    .into_iter()
+                    .filter(|&p| p != me)
+                    .collect();
+            let not_with = scheduler::resolve_refs(&item.check.not_with, |n| resolve(n, false))
+                .map_err(|e| format!("check {}: {e}", item.key))?;
+            entries.push(scheduler::Entry {
+                name: item.key.clone(),
+                after,
+                not_with,
+                exclusive: item.check.exclusive,
+                weight: item.check.weight,
+            });
+        }
+        let mut covers_run: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+        for (x, by) in sel.cover_by.iter().enumerate() {
+            if let Some(y) = by {
+                covers_run[*y].push(x);
+            }
+        }
+        let key_to_item: HashMap<&str, usize> = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| (it.key.as_str(), i))
+            .collect();
+
+        let ctx = Ctx {
+            root: &repo.root,
+            items: &items,
+            cfgs: [Some(&local), protected.as_ref()],
+            fp: Mutex::new(FpState {
+                fpr,
+                shared: [Some(local_shared), protected_shared],
+                listed_at: None,
+                shared_at: [None, None],
+            }),
+            record: &record,
+            run_id: run_id.clone(),
+            wt: wt.clone(),
+            run_dir: run_dir.clone(),
+            covers_run,
+            results: Mutex::new((0..items.len()).map(|_| None).collect()),
+            errors: Mutex::new(Vec::new()),
+        };
+        let jobs = opts
+            .jobs
+            .map_or_else(|| scheduler::resolve_jobs(&local.run.jobs), |j| j.max(1));
+        let fail_fast = opts.fail_fast.unwrap_or(local.run.fail_fast);
+        let reports = scheduler::run(entries, jobs, fail_fast, &SIGNALLED, |e, stop| {
+            let idx = key_to_item[e.name.as_str()];
+            if !sel.runs[idx] {
+                // Covered: its covering entry has decided already.
+                return lock(&ctx.results)[idx]
+                    .as_ref()
+                    .map_or(Outcome::Fail, |d| d.outcome);
+            }
+            let done = run_item(&ctx, idx, stop);
+            let outcome = done.outcome;
+            lock(&ctx.results)[idx] = Some(done);
+            outcome
+        });
+        cancelled = SIGNALLED.load(Ordering::SeqCst);
+        errors.extend(lock(&ctx.errors).drain(..));
+        let mut results = std::mem::take(&mut *lock(&ctx.results));
+
+        let report_of: HashMap<&str, &scheduler::Report> =
+            reports.iter().map(|r| (r.name.as_str(), r)).collect();
+        for (i, item) in items.iter().enumerate() {
+            if !sel.selected[i] {
+                if sel.cached[i] {
+                    lines.push(Line {
+                        outcome: Outcome::Cached,
+                        name: item.key.clone(),
+                        secs: None,
+                        note: None,
+                        log: None,
+                    });
+                }
+                continue;
+            }
+            let (outcome, secs, note, log) = match results[i].take() {
+                Some(d) => (d.outcome, Some(d.secs), d.note, d.log),
+                None => {
+                    // Not started: `not_run`, behind a failed predecessor or
+                    // the cancel; a covered entry behind its covering one.
+                    let (o, n) = match (report_of.get(item.key.as_str()), sel.cover_by[i]) {
+                        (Some(r), _) if r.outcome != Outcome::NotRun => {
+                            (r.outcome, Some("internal error".to_string()))
+                        }
+                        (Some(r), _) => (Outcome::NotRun, r.note.clone()),
+                        (None, Some(y)) => {
+                            let ydone = match report_of.get(items[y].key.as_str()) {
+                                Some(r) if r.outcome == Outcome::NotRun => None,
+                                _ => Some(format!("after {} failed", items[y].key)),
+                            };
+                            (Outcome::NotRun, ydone)
+                        }
+                        (None, None) => (Outcome::NotRun, None),
+                    };
+                    (o, None, n, None)
+                }
+            };
+            let secs = if outcome == Outcome::NotRun {
+                None
+            } else {
+                secs
+            };
+            lines.push(Line {
+                outcome,
+                name: item.key.clone(),
+                secs,
+                note,
+                log,
+            });
+        }
+
+        drop(done_marker);
+        prune_runs(&wt_dir, local.run.keep_runs as usize);
+    } else {
+        for (i, item) in items.iter().enumerate() {
+            if sel.cached[i] {
+                lines.push(Line {
+                    outcome: Outcome::Cached,
+                    name: item.key.clone(),
+                    secs: None,
+                    note: None,
+                    log: None,
+                });
+            }
+        }
+    }
+
+    let total = started.elapsed().as_secs_f64();
+    let (verdict_line, failed) = verdict(&lines, n_selected, cancelled, total);
+    if !opts.quiet && n_selected > 0 {
+        let width = lines.iter().map(|l| l.name.len()).max().unwrap_or(0);
+        for l in &lines {
+            println!("{}", format_line(l, width));
+        }
+    }
+    println!("{verdict_line}");
+    if let Some(e) = errors.first() {
+        eprintln!("vouch: {e}");
+        return Ok(ExitCode::from(2));
+    }
+    let any_findings = lines.iter().any(|l| l.outcome == Outcome::Findings);
+    Ok(ExitCode::from(u8::from(failed || any_findings)))
+}

@@ -82,6 +82,7 @@ type Resolved = Result<Option<Triple>, String>;
 pub type CheckFingerprint = (String, Result<String, String>);
 
 /// The parts of a fingerprint that depend on the config only, not on the check.
+#[derive(Clone)]
 pub struct Shared {
     global: Vec<u8>,
     env: Vec<u8>,
@@ -235,6 +236,47 @@ impl Fingerprinter {
     /// `root` is the top directory of the work tree.
     pub fn new(root: &Path, source: Source) -> Result<Fingerprinter, String> {
         let fmt = object_format(root, &source)?;
+        let (entries, file_mode) = Self::list_entries(root, &source, fmt)?;
+        let computed_dir = match &source {
+            Source::Commit { export_dir, .. } => export_dir.clone(),
+            _ => root.to_path_buf(),
+        };
+        Ok(Fingerprinter {
+            root: root.to_path_buf(),
+            source,
+            fmt,
+            file_mode,
+            entries,
+            resolved: HashMap::new(),
+            computed_dir,
+            computed_cache: HashMap::new(),
+            env: std::env::vars_os().collect(),
+            command_timeout: COMMAND_TIMEOUT,
+        })
+    }
+
+    /// Read the work tree again (files added, removed or changed since the
+    /// listing) and drop every cached result; the shared part (`shared`) must
+    /// be computed again afterwards. Does nothing for the index and a commit:
+    /// they cannot change under a run.
+    pub fn relist(&mut self) -> Result<(), String> {
+        if !self.is_worktree() {
+            return Ok(());
+        }
+        let (entries, file_mode) = Self::list_entries(&self.root, &self.source, self.fmt)?;
+        self.entries = entries;
+        self.file_mode = file_mode;
+        self.resolved.clear();
+        self.computed_cache.clear();
+        Ok(())
+    }
+
+    fn list_entries(
+        root: &Path,
+        source: &Source,
+        fmt: ObjectFormat,
+    ) -> Result<(BTreeMap<String, Entry>, bool), String> {
+        let source = source.clone();
         let mut file_mode = true;
         let list = match &source {
             Source::Worktree => {
@@ -301,22 +343,7 @@ impl Fingerprinter {
             // A tracked entry wins over the untracked listing of the same path.
             entries.entry(p).or_insert(e);
         }
-        let computed_dir = match &source {
-            Source::Commit { export_dir, .. } => export_dir.clone(),
-            _ => root.to_path_buf(),
-        };
-        Ok(Fingerprinter {
-            root: root.to_path_buf(),
-            source,
-            fmt,
-            file_mode,
-            entries,
-            resolved: HashMap::new(),
-            computed_dir,
-            computed_cache: HashMap::new(),
-            env: std::env::vars_os().collect(),
-            command_timeout: COMMAND_TIMEOUT,
-        })
+        Ok((entries, file_mode))
     }
 
     /// Replace the environment `[env]` reads (default: this process's).
