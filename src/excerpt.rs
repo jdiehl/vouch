@@ -305,6 +305,10 @@ impl Budget {
         let mut max = MAX_LINES;
         loop {
             let lines = scan.failure(max);
+            // An excerpt with no tail line left says nothing: send to the log.
+            if lines.iter().any(|l| l.starts_with("... the last 0 of ")) {
+                return self.more(check);
+            }
             if self.take(&lines) {
                 return lines;
             }
