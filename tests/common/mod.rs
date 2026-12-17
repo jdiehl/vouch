@@ -74,6 +74,11 @@ pub fn bare_start() -> TempDir {
     let d = t.path();
     git(d, &["init", "-q", "--initial-branch=main"]);
     git(d, &["config", "commit.gpgsign", "false"]);
+    // Quick commits under load, with git's background maintenance on, have
+    // lost objects for good. `maintenance.auto=false` stops it; `gc.auto=0`
+    // alone does not.
+    git(d, &["config", "maintenance.auto", "false"]);
+    git(d, &["config", "gc.auto", "0"]);
     write(d, "vouch.toml", CONFIG);
     write(d, "src/a.txt", "one");
     write(d, "docs/d.md", "one");

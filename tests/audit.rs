@@ -272,7 +272,7 @@ fn json_output_keeps_to_the_budget_and_counts_the_omitted() {
         commit_text(d, &format!("unpassed {i}"), false);
     }
     let o = vouch(d, &["status", "main", "--since", &old, "--json"]);
-    assert_eq!(code(&o), 1);
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
     assert!(out(&o).len() <= 12_000 + 1, "{} bytes", out(&o).len());
     let v: Value = serde_json::from_str(out(&o).trim()).unwrap();
     let listed = v["commits"].as_array().unwrap().len();
@@ -1007,7 +1007,7 @@ fn one_commit_with_a_very_long_missing_list_is_still_named_in_json() {
     git(d, &["commit", "-q", "-am", "many"]);
     let tip = git(d, &["rev-parse", "HEAD"]);
     let o = vouch(d, &["status", "main", "--since", &old, "--json"]);
-    assert_eq!(code(&o), 1);
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
     assert!(out(&o).len() <= 12_000 + 1, "{} bytes", out(&o).len());
     let v: Value = serde_json::from_str(out(&o).trim()).unwrap();
     assert_eq!(result_of(&v, &tip), "missing", "{v}");
@@ -1029,7 +1029,7 @@ fn three_commits_with_150_missing_checks_each_are_all_named_in_json() {
     let b = commit_text(d, "two", false);
     let c = commit_text(d, "three", false);
     let o = vouch(d, &["status", "main", "--since", &old, "--json"]);
-    assert_eq!(code(&o), 1);
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
     assert!(out(&o).len() <= 12_000 + 1, "{} bytes", out(&o).len());
     let v: Value = serde_json::from_str(out(&o).trim()).unwrap();
     for id in [&a, &b, &c] {
@@ -1070,7 +1070,7 @@ fn a_very_long_ref_or_base_is_cut_wherever_it_is_echoed() {
             vec!["status", "main", "--since", name.as_str()],
         ] {
             let o = vouch(d, &args);
-            assert_eq!(code(&o), 2);
+            assert_eq!(code(&o), 2, "{}{}", out(&o), err(&o));
             assert!(err(&o).len() < 600, "{} bytes", err(&o).len());
         }
     }
