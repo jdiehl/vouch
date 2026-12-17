@@ -52,6 +52,9 @@ pub enum Command {
     Status {
         #[arg(name = "ref")]
         git_ref: Option<String>,
+        /// Judge every commit of `<base>..<ref>` (the audit).
+        #[arg(long, value_name = "BASE")]
+        since: Option<String>,
     },
     /// List the checks.
     List,
@@ -139,13 +142,15 @@ pub enum HooksCommand {
 }
 
 impl Command {
-    /// `init` and `doctor` work without a vouch.toml.
+    /// `init` and `doctor` work without a vouch.toml, and so does the audit,
+    /// which reads the configs of the commits.
     pub fn needs_config(&self) -> bool {
         !matches!(
             self,
             Command::Init
                 | Command::Doctor
                 | Command::Hook { .. }
+                | Command::Status { since: Some(_), .. }
                 | Command::Hooks {
                     action: HooksCommand::Uninstall
                 }

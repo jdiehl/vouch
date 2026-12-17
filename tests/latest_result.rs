@@ -15,7 +15,10 @@ const TS: &str = "2026-12-08T10:15:00.000Z";
 /// A repository on `main` holding `vouch.toml` and `src/a.txt`, with the hooks
 /// installed after the first commit.
 fn gated(config: &str) -> TempDir {
-    let t = tempfile::tempdir().unwrap();
+    gated_in(tempfile::tempdir().unwrap(), config)
+}
+
+fn gated_in(t: TempDir, config: &str) -> TempDir {
     let d = t.path();
     git(d, &["init", "-q", "--initial-branch=main"]);
     git(d, &["config", "commit.gpgsign", "false"]);
@@ -456,13 +459,25 @@ fn ac11_coverage_does_not_chain() {
 /// manual. `small` runs on the branch side, `big@main` covers `small@main`,
 /// and both are the same name and fingerprint.
 fn failing_and_covered(big: &str, small: &str) -> (TempDir, String) {
+    // The checks wait for a line of the record, and give up after 20 seconds
+    // by leaving a mark that the test looks for.
+    let t = tempfile::tempdir().unwrap();
+    let record = t.path().join(".git/vouch/record.jsonl");
+    let mark = t.path().join(".git/gave-up");
+    let (big, small) = (
+        big.replace("RECORD", record.to_str().unwrap())
+            .replace("MARK", mark.to_str().unwrap()),
+        small
+            .replace("RECORD", record.to_str().unwrap())
+            .replace("MARK", mark.to_str().unwrap()),
+    );
     let cfg = |manual: &str| {
         format!(
             "[check.big]\nrun = \"{big}\"\ninputs = [\"src/**\"]\n{manual}covers = [\"small\"]\n\
              [check.small]\nrun = \"{small}\"\ninputs = [\"src/**\"]\n"
         )
     };
-    let t = gated(&cfg(""));
+    let t = gated_in(t, &cfg(""));
     let d = t.path();
     git(d, &["checkout", "-q", "-b", "feat"]);
     write(d, "vouch.toml", &cfg("manual = true\n"));
@@ -492,6 +507,7 @@ fn a_failure_is_not_undone_and_a_later_run_restores_it(
     let d = t.path();
     let o = vouch(d, &["run", "--jobs", "4"]);
     assert_eq!(code(&o), 1, "{}", out(&o));
+    assert!(!d.join(".git/gave-up").exists(), "a wait ran out");
     assert!(out(&o).contains("fail      small"), "{}", out(&o));
     let (covered, fail) = covered_and_fail_positions(d);
     let fail = fail.expect("small failed");
@@ -535,14 +551,27 @@ fn a_failure_is_not_undone_and_a_later_run_restores_it(
 // Requirement: AC-11
 // Requirement: RF-REC-3
 fn ac11_a_failure_of_the_run_is_not_undone_by_a_covered_line_that_finishes_after_it() {
-    a_failure_is_not_undone_and_a_later_run_restores_it("sleep 1", "exit 1", false);
+    a_failure_is_not_undone_and_a_later_run_restores_it(&wait_for("fail", "true"), "exit 1", false);
 }
 
 #[test]
 // Requirement: AC-11
 // Requirement: RF-REC-3
 fn ac11_a_failure_of_the_run_is_not_undone_by_a_covered_line_that_finishes_before_it() {
-    a_failure_is_not_undone_and_a_later_run_restores_it("true", "sleep 1; exit 1", true);
+    a_failure_is_not_undone_and_a_later_run_restores_it(
+        "true",
+        &wait_for("covered", "exit 1"),
+        true,
+    );
+}
+
+/// A command that waits until the record has a line with the outcome, then
+/// runs `then`. After 20 seconds it leaves a mark and fails.
+fn wait_for(outcome: &str, then: &str) -> String {
+    format!(
+        "n=0; until grep -q :.{outcome} RECORD; do n=$((n+1)); \
+         if test $n -gt 400; then touch MARK; exit 3; fi; sleep 0.05; done; {then}"
+    )
 }
 
 const OLD: &str = "2000-01-01T00:00:00.000Z";

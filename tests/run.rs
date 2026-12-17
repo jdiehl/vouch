@@ -15,7 +15,10 @@ fn git(dir: &Path, args: &[&str]) {
 
 /// A repository on `main` with `vouch.toml` and the given files committed.
 fn repo(config: &str, files: &[(&str, &str)]) -> TempDir {
-    let t = tempfile::tempdir().unwrap();
+    repo_in(tempfile::tempdir().unwrap(), config, files)
+}
+
+fn repo_in(t: TempDir, config: &str, files: &[(&str, &str)]) -> TempDir {
     let d = t.path();
     git(d, &["init", "-q", "--initial-branch=main"]);
     git(d, &["config", "user.name", "Test"]);
@@ -631,8 +634,18 @@ const BIG_SMALL: &str = "[check.big]\nrun = \"true\"\ninputs = [\"a.txt\"]\n\n[c
 fn coverage_does_not_cross_sides_when_the_covers_differ() {
     // `small@main` fails after `big` has covered `small`: a failure that comes
     // first would keep the covered line away (the same name and fingerprint).
-    let slow = BIG_SMALL.replace("exit 1", "sleep 1; exit 1");
-    let r = repo(&slow, &[("a.txt", "a\n")]);
+    // `small@main` waits for the covered line, so it fails after it.
+    let t = tempfile::tempdir().unwrap();
+    let record = t.path().join(".git/vouch/record.jsonl");
+    let mark = t.path().join(".git/gave-up");
+    let wait = format!(
+        "n=0; until grep -q :.covered {}; do n=$((n+1)); \
+         if test $n -gt 400; then touch {}; exit 3; fi; sleep 0.05; done; exit 1",
+        record.display(),
+        mark.display()
+    );
+    let slow = BIG_SMALL.replace("exit 1", &wait);
+    let r = repo_in(t, &slow, &[("a.txt", "a\n")]);
     let local = slow.replace(
         "inputs = [\"a.txt\"]\n\n[check.small]",
         "inputs = [\"a.txt\"]\ncovers = [\"small\"]\n\n[check.small]",
@@ -641,6 +654,7 @@ fn coverage_does_not_cross_sides_when_the_covers_differ() {
     let o = vouch(r.path(), &["run"]);
     let text = out(&o);
     // The protected side has no covers: its `small` runs and fails.
+    assert!(!mark.exists(), "the wait ran out: {text}");
     assert_eq!(code(&o), 1, "{text}");
     assert!(text.contains("covered   small "), "{text}");
     assert!(text.contains("fail      small@main"), "{text}");

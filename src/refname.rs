@@ -3,6 +3,11 @@
 use crate::repo::git;
 use std::path::Path;
 
+/// A name as echoed in a message: cut, so a very long one cannot fill the output.
+pub fn shown(name: &str) -> String {
+    crate::excerpt::one_line(name, 80)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
     Branch,
@@ -41,10 +46,39 @@ fn split_name(rev: &str) -> (&str, &str) {
     (rev, "")
 }
 
+/// Does the ref exist? A ref that points at a missing object still exists
+/// (`show-ref` ends with 128 for it, 1 for a ref that is absent): it must stay
+/// a candidate, so that it is judged as broken and never replaced by another
+/// name.
 fn ref_exists(root: &Path, full: &str) -> Result<bool, String> {
-    Ok(run(root, &["show-ref", "--verify", "--quiet", full])?
-        .status
-        .success())
+    // HEAD is a file of the git directory that may be a dangling symref
+    // (an unborn branch): only names under refs/ are looked up as files.
+    let file_counts = |root: &Path| {
+        if full.starts_with("refs/") {
+            crate::run::loose_ref_in_the_way(root, full)
+        } else {
+            Ok(false)
+        }
+    };
+    let o = run(root, &["show-ref", "--verify", "--quiet", full])?;
+    match o.status.code() {
+        Some(0) => Ok(true),
+        // Absent, or a loose file that git does not list: the file counts.
+        Some(1) => file_counts(root),
+        _ => {
+            // Broken or unreadable: a loose file or a packed line names it.
+            let o = run(root, &["for-each-ref", "--format=%(refname)", "--", full])?;
+            if o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l == full)
+            {
+                return Ok(true);
+            }
+            // for-each-ref skips a broken loose file too (the null id).
+            file_counts(root)
+        }
+    }
 }
 
 /// What `name` stands for: a full id, `HEAD`, a full ref name, or `name`
@@ -63,7 +97,7 @@ fn resolve_name(root: &Path, name: &str) -> Result<String, String> {
         return if ref_exists(root, exact)? {
             Ok(exact.to_string())
         } else {
-            Err(format!("unknown ref: {name}"))
+            Err(format!("unknown ref: {}", shown(name)))
         };
     }
 
@@ -87,8 +121,10 @@ fn resolve_name(root: &Path, name: &str) -> Result<String, String> {
     // A file of the git directory such as ORIG_HEAD. With warnAmbiguousRefs on
     // (the default) git prints nothing when a branch or tag has the same name,
     // so the setting is turned off for this one call.
+    // A pseudo-ref that is itself a symbolic ref prints the name of its target
+    // instead of its own, so `symbolic-ref` is asked too.
     if name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
-        && text(
+        && (text(
             root,
             &[
                 "-c",
@@ -102,6 +138,7 @@ fn resolve_name(root: &Path, name: &str) -> Result<String, String> {
         )?
         .as_deref()
             == Some(name)
+            || text(root, &["symbolic-ref", "-q", name])?.is_some())
     {
         add(Kind::Other, name.to_string());
     }
@@ -127,7 +164,7 @@ fn resolve_name(root: &Path, name: &str) -> Result<String, String> {
     match found.len() {
         0 => Ok(name.to_string()),
         1 => Ok(found.remove(0).1),
-        _ => Err(format!("ambiguous ref {name}")),
+        _ => Err(format!("ambiguous ref {}", shown(name))),
     }
 }
 
@@ -135,7 +172,7 @@ fn resolve_name(root: &Path, name: &str) -> Result<String, String> {
 /// by the order on the name before its first `~`, `^`, `@{` or `:`.
 pub fn resolve_commit(root: &Path, rev: &str) -> Result<String, String> {
     if rev.starts_with('-') || rev.is_empty() {
-        return Err(format!("invalid ref: {rev}"));
+        return Err(format!("invalid ref: {}", shown(rev)));
     }
     let (name, rest) = split_name(rev);
     let full = if name.is_empty() {
@@ -155,13 +192,13 @@ pub fn resolve_commit(root: &Path, rev: &str) -> Result<String, String> {
     let expr = format!("{full}{rest}");
     let id = match text(root, &["rev-parse", "--verify", "-q", &expr])? {
         Some(id) if !id.starts_with('^') => id,
-        _ => return Err(format!("unknown ref: {rev}")),
+        _ => return Err(format!("unknown ref: {}", shown(rev))),
     };
     match text(
         root,
         &["rev-parse", "--verify", "-q", &format!("{id}^{{commit}}")],
     )? {
         Some(id) => Ok(id),
-        None => Err(format!("{rev} is not a commit")),
+        None => Err(format!("{} is not a commit", shown(rev))),
     }
 }

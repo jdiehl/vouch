@@ -1,3 +1,4 @@
+mod audit;
 mod cli;
 mod doctor;
 // Most of the config API is used by later commands.
@@ -123,6 +124,9 @@ fn main() -> ExitCode {
     }
     let name = command.name();
     let fail = |msg: &str| usage_error(cli.json, name, msg);
+    if cli.config.is_some() && matches!(command, Command::Status { since: Some(_), .. }) {
+        return fail("--config cannot be combined with --since: the audit reads the vouch.toml of each commit");
+    }
     let repo = match repo::resolve(
         cli.dir.as_deref(),
         cli.config.as_deref(),
@@ -217,10 +221,12 @@ fn main() -> ExitCode {
                 Err(msg) => fail(&msg),
             }
         }
-        Command::Status { git_ref } => match status::status(&repo, git_ref.as_deref(), cli.json) {
-            Ok(code) => code,
-            Err(msg) => fail(&msg),
-        },
+        Command::Status { git_ref, since } => {
+            match status::status(&repo, git_ref.as_deref(), since.as_deref(), cli.json) {
+                Ok(code) => code,
+                Err(msg) => fail(&msg),
+            }
+        }
         Command::Which { paths } => {
             let rel = match repo::relative_paths(&repo.root, cli.dir.as_deref(), &paths)
                 .and_then(|r| repo::expand_dirs(&repo.root, r))

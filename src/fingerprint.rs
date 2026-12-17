@@ -188,8 +188,27 @@ pub struct Parts {
     pub versions: BTreeMap<String, String>,
 }
 
+/// What several fingerprinters of one audit can share: the output of a
+/// `[versions]` command (it runs in the repository's root with the process
+/// environment, so it does not depend on the commit judged) and the object
+/// format. The key holds everything that can change the output: the root, the
+/// command text and the timeout.
+#[derive(Clone, Default)]
+pub struct Memo {
+    versions: std::sync::Arc<std::sync::Mutex<VersionCache>>,
+    format: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, ObjectFormat>>>,
+}
+
+type VersionEntry = Result<(Status, Vec<u8>), String>;
+type VersionCache = HashMap<(PathBuf, String, Duration), VersionEntry>;
+
+fn lock_memo<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Computes fingerprints against one source; lists the files once.
 pub struct Fingerprinter {
+    memo: Option<Memo>,
     root: PathBuf,
     source: Source,
     fmt: ObjectFormat,
@@ -340,13 +359,34 @@ enum Class {
 impl Fingerprinter {
     /// `root` is the top directory of the work tree.
     pub fn new(root: &Path, source: Source) -> Result<Fingerprinter, String> {
+        Self::with_memo(root, source, None)
+    }
+
+    /// [`Fingerprinter::new`] sharing the `memo` of one audit.
+    pub fn with_memo(
+        root: &Path,
+        source: Source,
+        memo: Option<&Memo>,
+    ) -> Result<Fingerprinter, String> {
+        let format_of = |source: &Source| -> Result<ObjectFormat, String> {
+            if let Some(m) = memo {
+                if let Some(f) = lock_memo(&m.format).get(root) {
+                    return Ok(*f);
+                }
+            }
+            let f = object_format(root, source)?;
+            if let Some(m) = memo {
+                lock_memo(&m.format).insert(root.to_path_buf(), f);
+            }
+            Ok(f)
+        };
         let (fmt, listing) = if matches!(source, Source::Index { .. }) {
             // The intent-to-add lookup needs the format first.
-            let fmt = object_format(root, &source)?;
+            let fmt = format_of(&source)?;
             (fmt, Self::list_entries(root, &source, Some(fmt))?)
         } else {
             let (fmt, listing) = std::thread::scope(|s| {
-                let fmt = s.spawn(|| object_format(root, &source));
+                let fmt = s.spawn(|| format_of(&source));
                 let listing = Self::list_entries(root, &source, None);
                 (
                     fmt.join()
@@ -373,6 +413,7 @@ impl Fingerprinter {
             computed_cache: HashMap::new(),
             env: std::env::vars_os().collect(),
             command_timeout: COMMAND_TIMEOUT,
+            memo: memo.cloned(),
         })
     }
 
@@ -927,10 +968,26 @@ impl Fingerprinter {
         for (name, cmd) in &cfg.versions {
             // Output and failure have different framing tags, so no output
             // can produce the bytes of a failure.
-            let o = run_sh(cmd, &self.root, self.command_timeout, true)?;
-            let e = match o.status {
+            let key = (self.root.clone(), cmd.clone(), self.command_timeout);
+            let cached = self
+                .memo
+                .as_ref()
+                .and_then(|m| lock_memo(&m.versions).get(&key).cloned());
+            let result = match cached {
+                Some(r) => r,
+                None => {
+                    let r = run_sh(cmd, &self.root, self.command_timeout, true)
+                        .map(|o| (o.status, o.stdout));
+                    if let Some(m) = &self.memo {
+                        lock_memo(&m.versions).insert(key, r.clone());
+                    }
+                    r
+                }
+            };
+            let (status, stdout) = result?;
+            let e = match status {
                 Status::Exit(0) => {
-                    let mut out = o.stdout;
+                    let mut out = stdout;
                     while out.last().is_some_and(|b| b.is_ascii_whitespace()) {
                         out.pop();
                     }

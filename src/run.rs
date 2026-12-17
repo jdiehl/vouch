@@ -170,20 +170,9 @@ pub(crate) fn load_protected(root: &Path, branch: &str) -> Result<Option<Config>
     match o.status.code() {
         Some(0) => {}
         Some(1) => {
-            // show-ref also exits 1 for a loose ref file with garbage or a
-            // dangling symref; for-each-ref skips those too. A file at the
-            // ref's place means the ref exists and is broken.
-            let c = git(root)
-                .args(["rev-parse", "--git-common-dir"])
-                .output()
-                .map_err(|e| format!("cannot run git: {e}"))?;
-            if !c.status.success() {
-                return Err(format!("cannot read branch {branch}"));
-            }
-            let printed = String::from_utf8_lossy(&c.stdout).trim_end().to_string();
-            let loose = root.join(printed).join(&full);
-            // A directory is a branch like `main/x`, not a broken `main`.
-            if std::fs::symlink_metadata(&loose).is_ok_and(|m| !m.is_dir()) {
+            if loose_ref_in_the_way(root, &full)
+                .map_err(|_| format!("cannot read branch {branch}"))?
+            {
                 return Err(format!("{branch} does not resolve to a commit"));
             }
             return Ok(None);
@@ -191,6 +180,29 @@ pub(crate) fn load_protected(root: &Path, branch: &str) -> Result<Option<Config>
         _ => return Err(format!("cannot read branch {branch}")),
     }
     load_config_at(root, &full, branch)
+}
+
+/// `show-ref --verify` also exits 1 for a loose ref file with garbage, an
+/// empty one, a dangling symref or the null id, and `for-each-ref` skips those
+/// too. A file (not a directory) at the ref's place in the common git
+/// directory means the ref exists and is broken.
+pub(crate) fn loose_ref_in_the_way(root: &Path, full: &str) -> Result<bool, String> {
+    // `refs/heads` is never a ref; the reftable format keeps a placeholder
+    // file there.
+    if full == "refs/heads" {
+        return Ok(false);
+    }
+    let c = git(root)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .map_err(|e| format!("cannot run git: {e}"))?;
+    if !c.status.success() {
+        return Err("cannot find the git directory".to_string());
+    }
+    let printed = String::from_utf8_lossy(&c.stdout).trim_end().to_string();
+    let loose = root.join(printed).join(full);
+    // A directory is a branch like `main/x`, not a broken `main`.
+    Ok(std::fs::symlink_metadata(&loose).is_ok_and(|m| !m.is_dir()))
 }
 
 /// The `vouch.toml` of the commit `full` names (a full ref or a commit id);
@@ -201,33 +213,58 @@ pub(crate) fn load_config_at(
     full: &str,
     label: &str,
 ) -> Result<Option<Config>, String> {
-    let branch = label;
+    read_config_at(root, full).map_err(|e| e.text(label))
+}
+
+/// Why the config of a commit could not be read; the wording needs the label
+/// of the commit, which the caller of the cached read adds.
+#[derive(Clone)]
+pub(crate) enum ConfigFault {
+    /// git could not run.
+    Git(String),
+    NotACommit,
+    Unreadable,
+    NotUtf8,
+    Parse(String),
+}
+
+impl ConfigFault {
+    pub(crate) fn text(&self, label: &str) -> String {
+        match self {
+            ConfigFault::Git(m) => m.clone(),
+            ConfigFault::NotACommit => format!("{label} does not resolve to a commit"),
+            ConfigFault::Unreadable => format!("cannot read vouch.toml on {label}"),
+            ConfigFault::NotUtf8 => format!("vouch.toml on {label}: not valid UTF-8"),
+            ConfigFault::Parse(m) => format!("vouch.toml on {label}: {m}"),
+        }
+    }
+}
+
+/// `load_config_at` without the label: the commit's config is read once.
+pub(crate) fn read_config_at(root: &Path, full: &str) -> Result<Option<Config>, ConfigFault> {
     let run_git = |args: &[&str]| {
         git(root)
             .args(args)
             .output()
-            .map_err(|e| format!("cannot run git: {e}"))
+            .map_err(|e| ConfigFault::Git(format!("cannot run git: {e}")))
     };
     let o = run_git(&["rev-parse", "--verify", "-q", &format!("{full}^{{commit}}")])?;
     if !o.status.success() {
-        return Err(format!("{branch} does not resolve to a commit"));
+        return Err(ConfigFault::NotACommit);
     }
     let o = run_git(&["ls-tree", "-z", "--name-only", full, "--", "vouch.toml"])?;
     if !o.status.success() {
-        return Err(format!("cannot read vouch.toml on {branch}"));
+        return Err(ConfigFault::Unreadable);
     }
     if o.stdout.is_empty() {
         return Ok(None);
     }
     let out = run_git(&["show", &format!("{full}:vouch.toml")])?;
     if !out.status.success() {
-        return Err(format!("cannot read vouch.toml on {branch}"));
+        return Err(ConfigFault::Unreadable);
     }
-    let text = String::from_utf8(out.stdout)
-        .map_err(|_| format!("vouch.toml on {branch}: not valid UTF-8"))?;
-    Config::parse(&text)
-        .map(Some)
-        .map_err(|m| format!("vouch.toml on {branch}: {m}"))
+    let text = String::from_utf8(out.stdout).map_err(|_| ConfigFault::NotUtf8)?;
+    Config::parse(&text).map(Some).map_err(ConfigFault::Parse)
 }
 
 pub(crate) type Fingerprints = HashMap<String, Result<String, String>>;

@@ -1,7 +1,8 @@
 //! `vouch status [<ref>]`: whether a commit passed every required check.
 
 use crate::config::Config;
-use crate::fingerprint::{is_computed_error, Fingerprinter, Source};
+use crate::excerpt::{one_line, OUTPUT_BYTES};
+use crate::fingerprint::{is_computed_error, Fingerprinter, Memo, Source};
 use crate::hint::FAILED_TEXT;
 use crate::record::{self, Loaded, Record};
 use crate::repo::{git, Repo};
@@ -130,15 +131,38 @@ pub fn judge_with(
     protected: Option<Config>,
     loaded: &Loaded,
 ) -> Result<Judgement, String> {
-    let commit = commit.to_string();
     let short = &commit[..commit.len().min(7)];
-    let local = run::load_config_at(root, &commit, short)?;
+    let local = run::load_config_at(root, commit, short)?;
     if run::SIGNALLED.load(Ordering::SeqCst) {
         return Err("interrupted".to_string());
     }
     if local.is_none() && protected.is_none() {
         return Err(format!("no vouch.toml at {short} or on {branch}"));
     }
+    judge_with_local(
+        root,
+        commit,
+        branch,
+        local,
+        protected,
+        loaded,
+        &Memo::default(),
+    )
+}
+
+/// [`judge_with`] with the commit's own config already read (`None`: the
+/// commit has none; at least one side must have a config). `branch` names the
+/// protected side in the keys of its entries.
+pub fn judge_with_local(
+    root: &Path,
+    commit: &str,
+    branch: &str,
+    local: Option<Config>,
+    protected: Option<Config>,
+    loaded: &Loaded,
+    memo: &Memo,
+) -> Result<Judgement, String> {
+    let commit = commit.to_string();
     let local = local.unwrap_or_default();
 
     // `computed` commands run in an export of the commit; no export is made
@@ -156,12 +180,13 @@ pub fn judge_with(
     let export_dir = export
         .as_ref()
         .map_or_else(|| root.to_path_buf(), |e| e.path().to_path_buf());
-    let mut fpr = Fingerprinter::new(
+    let mut fpr = Fingerprinter::with_memo(
         root,
         Source::Commit {
             rev: commit.clone(),
             export_dir,
         },
+        Some(memo),
     )?;
     judge_source(&mut fpr, commit, &local, protected, branch, loaded)
 }
@@ -310,9 +335,17 @@ fn config_label(side: Side) -> &'static str {
 }
 
 /// `vouch status`: print the judgement and give the exit code.
-pub fn status(repo: &Repo, git_ref: Option<&str>, json: bool) -> Result<ExitCode, String> {
+pub fn status(
+    repo: &Repo,
+    git_ref: Option<&str>,
+    since: Option<&str>,
+    json: bool,
+) -> Result<ExitCode, String> {
     let rev = git_ref.unwrap_or("HEAD");
     run::install_signal_handlers();
+    if let Some(base) = since {
+        return crate::audit::audit(repo, rev, base, json);
+    }
     let judged = judge(repo, rev);
     // The temporary export is gone by now: `judge` has returned.
     if run::SIGNALLED.load(Ordering::SeqCst) {
@@ -336,53 +369,140 @@ pub fn status(repo: &Repo, git_ref: Option<&str>, json: bool) -> Result<ExitCode
             .map(|m| {
                 serde_json::json!({
                     "check": m.name,
-                    "config": match m.side { Side::Local => "local", Side::Protected => "protected" },
+                    "config": side_word(m.side),
                     "outcome": "missing",
                     "fp": m.fp,
                     "reason": m.reason,
                 })
             })
             .collect();
-        let obj = serde_json::json!({
+        // `gate` and `gate_reason` are not determined yet: `null`.
+        let mut obj = serde_json::json!({
             "version": 1,
             "command": "status",
-            "ref": rev,
+            "ref": crate::refname::shown(rev),
             "commit": j.commit,
             "verdict": if j.passed() { "pass" } else { "fail" },
             "exit": code,
-            "checks": checks,
+            "gate": null,
+            "gate_reason": null,
+            "since": null,
+            "ancestor": null,
+            "commits": null,
+            "weakened": null,
+            "audited_written": null,
+            "audit_note": null,
         });
+        let used = obj.to_string().len() + 40;
+        let sizes: Vec<usize> = checks.iter().map(|c| c.to_string().len() + 1).collect();
+        let kept = keep_within(&sizes, OUTPUT_BYTES.saturating_sub(used));
+        let total = checks.len();
+        obj["checks"] = serde_json::Value::Array(checks.into_iter().take(kept).collect());
+        if kept < total {
+            obj["omitted"] = serde_json::json!(total - kept);
+        }
         println!("{obj}");
     } else {
-        let width = j.missing.iter().map(|m| m.name.len()).max().unwrap_or(0);
-        for m in &j.missing {
-            let reason = m
-                .reason
-                .as_ref()
-                .map_or(String::new(), |r| format!(": {r}"));
-            println!(
-                "{:<9} {:<width$} {}{reason}",
-                "missing",
-                m.name,
-                config_label(m.side)
-            );
-        }
-        if j.passed() {
-            println!(
+        let names: Vec<String> = j.missing.iter().map(|m| m.key.clone()).collect();
+        let verdict = if j.passed() {
+            format!(
                 "vouch status: pass: {} entries passed at {short}",
                 j.entries
-            );
+            )
         } else {
-            let names: Vec<&str> = j.missing.iter().map(|m| m.key.as_str()).collect();
-            println!(
+            format!(
                 "vouch status: fail: {} of {} entries missing at {short} ({})",
                 j.missing.len(),
                 j.entries,
-                names.join(", ")
-            );
+                name_list(&names)
+            )
+        };
+        let width = j
+            .missing
+            .iter()
+            .take(MISSING_LINES)
+            .map(|m| m.name.chars().count())
+            .max()
+            .unwrap_or(0);
+        let lines: Vec<String> = j
+            .missing
+            .iter()
+            .take(MISSING_LINES)
+            .map(|m| {
+                let reason = m
+                    .reason
+                    .as_ref()
+                    .map_or(String::new(), |r| format!(": {r}"));
+                one_line(
+                    &format!(
+                        "{:<9} {:<width$} {}{reason}",
+                        "missing",
+                        m.name,
+                        config_label(m.side)
+                    ),
+                    LINE_CHARS,
+                )
+            })
+            .collect();
+        let more_cost = format!("... {} more entries\n", j.missing.len()).len();
+        let room = OUTPUT_BYTES.saturating_sub(verdict.len() + 1 + more_cost);
+        let shown = fit_lines(&lines, room);
+        for l in &lines[..shown] {
+            println!("{l}");
         }
+        if j.missing.len() > shown {
+            println!("... {} more entries", j.missing.len() - shown);
+        }
+        println!("{verdict}");
     }
     Ok(ExitCode::from(code))
+}
+
+/// The most `missing` lines a plain `status` prints.
+const MISSING_LINES: usize = 20;
+/// Every line of the output but the verdict is cut to this many characters.
+pub(crate) const LINE_CHARS: usize = 200;
+/// The names a verdict lists.
+pub(crate) const VERDICT_NAMES: usize = 5;
+
+pub(crate) fn side_word(side: Side) -> &'static str {
+    match side {
+        Side::Local => "local",
+        Side::Protected => "protected",
+    }
+}
+
+/// `a, b, c, d, e, and 2 more`: at most [`VERDICT_NAMES`] names.
+pub(crate) fn name_list(names: &[String]) -> String {
+    let mut out: Vec<String> = names.iter().take(VERDICT_NAMES).cloned().collect();
+    if names.len() > VERDICT_NAMES {
+        out.push(format!("and {} more", names.len() - VERDICT_NAMES));
+    }
+    out.join(", ")
+}
+
+/// How many of `lines` fit in `room` bytes, each with its newline.
+pub(crate) fn fit_lines(lines: &[String], room: usize) -> usize {
+    let mut used = 0;
+    for (i, l) in lines.iter().enumerate() {
+        used += l.len() + 1;
+        if used > room {
+            return i;
+        }
+    }
+    lines.len()
+}
+
+/// How many leading items fit in `room` bytes, `sizes` being the cost of each.
+pub(crate) fn keep_within(sizes: &[usize], room: usize) -> usize {
+    let mut used = 0;
+    for (i, s) in sizes.iter().enumerate() {
+        used += *s;
+        if used > room {
+            return i;
+        }
+    }
+    sizes.len()
 }
 
 #[cfg(test)]
