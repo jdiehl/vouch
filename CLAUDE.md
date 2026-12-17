@@ -2,12 +2,14 @@
 
 A check runner and merge gate for agent-driven repositories: one globally installed Rust binary that runs a repo's checks (configured in its `vouch.toml`), caches each check's pass by input fingerprint, and lets the protected branch move only to commits that passed. Primary users are coding agents working in sandboxed git worktrees.
 
+Open source (MIT), public on GitHub: `jdiehl/vouch`. Everything committed here, commit messages included, becomes public with the next push: no secrets, no personal data, no internal details of other projects.
+
 Brief: `docs/brief.md`. Build plan, decisions taken with the user and the command interface: `docs/plan/bootstrap.md`.
 
 ## Way of working
 - The main session orchestrates (talks to the user, verifies evidence); subagents do hands-on work and return evidence, each of the type made for its task (`.claude/agents/`).
 - Models: implementation (`worker`, `merger`, `docs-writer`, fix rounds) always Sonnet; reviews (`reviewer`, `docs-reviewer`) always Opus. Name the model on every agent start. A Sonnet worker that fails its checks twice is replaced by a fresh Sonnet worker with the reviewer's exact findings.
-- The user authorized an autonomous build of M1–M3: merge each increment after `scripts/check` passes and an Opus review approved; stop only on a real blocker. Never push (no remote).
+- The user authorized an autonomous build of M1–M4: merge each increment into the local `main` after `scripts/check` passes and an Opus review approved; stop only on a real blocker. Never push: the user pushes to `origin`.
 - One increment = one worktree (`isolation: "worktree"` on the first agent; later agents get "Worktree: <path>") = one commit on `main` by `git merge --ff-only <branch>`, typed plain from the repository root, then `scripts/check-log main`.
 - Every permission prompt is auto-rejected (`.claude/hooks/deny-permission-prompts.sh`, log in `/tmp/claude/vouch/permission-requests.log`). Commands that must run outside the sandbox (`cargo install --path .`, the example's browser tests) are handed to the user as exact commands.
 - One short plain command per Bash call; no long chains.

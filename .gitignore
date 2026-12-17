@@ -1,4 +1,16 @@
+# Separate git repository, reference only
 /example/
+
+# Build output
 target/
+
+# Pass list of the interim check script used before vouch gated itself
+/.vouch-interim/
+
+# Claude Code, per machine
 .claude/settings.local.json
 .claude/worktrees/
+
+# macOS
+.DS_Store
+._*
