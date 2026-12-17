@@ -63,6 +63,7 @@ Nothing here is scheduled and none has an increment ID. These items came out of 
 - `--only` accepts the full name, and the base name for all of them. File names are quoted safely.
 - It needs a new name rule: `valid_name` in `src/config.rs` allows only `[a-z0-9][a-z0-9_-]*`, so `script-test:test-gate` is invalid today. The rule must cover capitals, dots and equal base names in two directories.
 - A branch that deletes a file drops that file's check. This is an exception to "a branch cannot drop a check" (decision 0002, point 1) that the docs must state and that needs the user's decision.
+- The user accepted this exception to decision 0002, point 1: deleting a matching file drops its check in one step, because the check is the file and the deletion shows in the diff.
 - Largest item, last.
 - Done when: a commit that adds a failing `scripts/test-new` is refused without a change of `vouch.toml`.
 
@@ -85,6 +86,7 @@ Not blocking.
 - A very long invalid command-line argument is echoed uncut by `clap`.
 - The test suite has not run on Linux yet; the first time is with the release workflow of 0.2.0.
 - GitHub retires the Ubuntu 22.04 runners on 17 April 2027, with planned job failures from 23 March 2027. Before then the two Linux release builds must run in an `ubuntu:22.04` container on 24.04 runners, or glibc 2.39 is accepted and the README changed.
+- git's background auto maintenance (`maintenance.auto`) stays on for this repository. If lock conflicts appear ("unable to lock ref", `index.lock`) or half-done ref updates while agents merge in parallel, set `git config maintenance.auto false` and run `git maintenance run` by hand.
 
 ## Open from M1
 

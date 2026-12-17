@@ -6,7 +6,7 @@ Working name: open (the binary is called `<tool>` below).
 
 Repositories worked on by coding agents (Claude Code and similar) need a gate: no change lands on the protected branch (`main`) unless its checks passed. Agents run the checks very often, in several git worktrees at once, and every needless rerun costs minutes and context.
 
-The first user is the knowledge-fabric repo (Go server, TypeScript web UI, about 40 checks, a full run of about 7 minutes). It gates today with bash (`scripts/check`, `scripts/_log.sh`, `.githooks/pre-commit`, `.githooks/reference-transaction`), which:
+The first user is the first adopting repository (Go server, TypeScript web UI, about 40 checks, a full run of about 7 minutes). It gates today with bash (`scripts/check`, `scripts/_log.sh`, `.githooks/pre-commit`, `.githooks/reference-transaction`), which:
 - remembers passes only per whole git tree, and only for a clean working tree;
 - picks checks from the diff since `merge-base main HEAD`, so a branch with server and web changes reruns the server checks after a web-only fix;
 - reruns everything after a commit whose content was already checked while uncommitted.
@@ -19,7 +19,7 @@ The first user is the knowledge-fabric repo (Go server, TypeScript web UI, about
 2. **It replaces the gate as well as the runner**: the git hooks call `<tool>`, which decides whether the protected branch may move.
 3. **Results are cached per check, by input fingerprint**, not per commit or tree:
    - fingerprint = hash of (the check's resolved config entry, the global inputs, the blob ids of every file its input globs match, the declared environment inputs);
-   - file hashes are git blob ids: tracked files from the index (`git ls-files -s`), dirty and untracked files hashed the way git hashes them, and a commit's files from `git ls-tree -r <commit>`, which needs no checkout. Measured on knowledge-fabric (1,386 files): 0.01–0.04 s for each of these;
+   - file hashes are git blob ids: tracked files from the index (`git ls-files -s`), dirty and untracked files hashed the way git hashes them, and a commit's files from `git ls-tree -r <commit>`, which needs no checkout. Measured on that repository (1,386 files): 0.01–0.04 s for each of these;
    - a check runs only if its fingerprint has no recorded pass. That one rule covers "rerun only what is left" (server checks already passed, web checks remain), "check, commit, check again: nothing runs", reverts, and sharing results between worktrees;
    - **a pass from a dirty working tree counts.** The inputs are hashed again after the run, and the result is thrown away if they changed during it. A partial commit (`git add -p`) gives different fingerprints, so its checks run again.
 4. **Parallel by default, configurable.** Ordering and conflicts are declared per check, with no lock files:
@@ -36,7 +36,7 @@ The first user is the knowledge-fabric repo (Go server, TypeScript web UI, about
 - Checks: name, `cmd` (a shell command), `inputs` (globs, `**` supported, `!` to exclude), and the ordering keys above.
 - Global inputs that invalidate every check: the config file itself, lockfiles, a toolchain file.
 - Inputs that are not files: environment variable values, and the output of version commands (`go version`, `node --version`). Gitignored files such as `node_modules` are covered only this way.
-- Computed inputs, optional: a command that prints extra paths. knowledge-fabric needs it because a script's tests are the test scripts that name it, found by grep.
+- Computed inputs, optional: a command that prints extra paths. The first adopting repository needs it because a script's tests are the test scripts that name it, found by grep.
 - Opt-in checks that no change selects (`manual = true`): they run only when named or with `--all`, and the gate does not require them. Example: the extended browser tests with screenshots and an accessibility scan.
 - One check may cover another (`covers = ["arch"]`): if both are selected, only the covering one runs.
 - Result mapping: exit 0 is pass. A configurable exit code means "findings": reported, `<tool>` exits non-zero, but the result counts as passed for the gate. Anything else is a failure.
@@ -75,12 +75,12 @@ The first user is the knowledge-fabric repo (Go server, TypeScript web UI, about
 - Temp files go under `$TMPDIR` or a configured temp root, never into the repository.
 
 ## Out of scope for v1
-- CI integration: knowledge-fabric's CI runs no checks; the gate is local.
+- CI integration: the first adopting repository's CI runs no checks; the gate is local.
 - Remote or shared caches between machines.
 - Locks between worktrees.
 
 ## Open questions (decide before or early in the build)
-1. **Which config judges a branch:** the branch's own (as knowledge-fabric does today: a branch may change its checks) or the protected branch's? A branch that deletes a check would otherwise pass more easily.
+1. **Which config judges a branch:** the branch's own (as the first adopting repository does today: a branch may change its checks) or the protected branch's? A branch that deletes a check would otherwise pass more easily.
 2. **Flaky tests:** retry a failed check once (configurable)? Record a pass that only came on a retry as "flaky" in the log and the output?
 3. **Output format details:** the exact text lines, and the JSON schema.
 4. **`needs`:** keep it, or have only `after`?
@@ -102,7 +102,7 @@ The first user is the knowledge-fabric repo (Go server, TypeScript web UI, about
 - Integration tests in throwaway git repositories (temp dirs) with stub checks (`sh -c 'exit 0'`, sleeps, files written), covering every scenario above.
 - Hook tests drive real `git` commands against an installed gate.
 
-## Adoption in knowledge-fabric (later, in that repo)
+## Adoption in the first adopting repository (later, in that repo)
 - Translate `steps_for` in `scripts/check` into the config, including the computed inputs for script tests.
 - Shadow mode first: run both the bash check and `<tool> plan` for a while, and compare which checks each would run.
 - Then switch the hooks and remove `scripts/check`, `scripts/_log.sh`, `scripts/check-log` and their tests (`scripts/test-gate`, 1,123 lines), with a decision record.

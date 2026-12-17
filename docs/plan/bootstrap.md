@@ -16,28 +16,16 @@ Each increment: one branch, one worktree, Sonnet worker → Opus review → Sonn
 
 Method: the `agentic-project-setup` skill (bootstrap mode), with two changes the user asked for:
 
-- **The checks are left out.** The skill's bash gate (`scripts/check`, `check-log`, `_log.sh`, `test-gate`, `.githooks/*`) is not installed here, and no check is proven failing for the harness. vouch *is* that gate's replacement; the bash version serves only as the reference, in `example/`. Until vouch can gate itself (end of M1 part 2), a branch lands when `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test` pass on it, run by the merger, and an Opus review approved it.
+- **The checks are left out.** The skill's bash gate (`scripts/check`, `check-log`, `_log.sh`, `test-gate`, `.githooks/*`) is not installed here, and no check is proven failing for the harness. vouch *is* that gate's replacement; the bash version served only as the reference for `fixtures/example/`. Until vouch can gate itself (end of M1 part 2), a branch lands when `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test` pass on it, run by the merger, and an Opus review approved it.
 - **Models:** every implementation agent (worker, merger, docs-writer, fix rounds) runs on **Sonnet**; every review (reviewer, docs-reviewer, spec/plan review) runs on **Opus**. No Opus worker, also not for the risky parts: there the Opus review comes before the merge, and a Sonnet worker that fails its checks twice is replaced by a fresh Sonnet worker with the reviewer's exact findings list.
 
 Every branch that changes the scheduler, fingerprinting, record or hooks gets the Opus review before the merge (the skill's rule for check scripts applies here to the whole product).
 
 Technical debt is recorded only when it is critical (a wrong pass, a gate bypass, a lost or corrupt record), as a short list at the end of this file. None is recorded.
 
-## Reference material in `example/`
+## Reference material
 
-`example/` is its own git repository (3 commits): knowledge-fabric's checks, copied unchanged, on a minimal notes app (Go server, 27 `.go` files; React/TS web UI).
-
-| What | Where | Used for |
-|---|---|---|
-| The old runner | `example/scripts/check` (533 lines): `steps_for` path table, `--plan`, `--only`, `--all`, `--dir`, short output, per-run logs, disk precondition | behaviour vouch must match or improve; source of the `vouch.toml` translation |
-| The old record and judge | `example/scripts/_log.sh` (94), `scripts/check-log` (43) | record semantics (pass per tree, judge installed from main) |
-| The old gate | `example/.githooks/pre-commit` (47), `.githooks/reference-transaction` (74) | the gate rules and edge cases (packed-refs, `branch -D`, rename onto main) |
-| The old gate tests | `example/scripts/test-gate` (1,123 lines) | a catalogue of gate cases to port to vouch's Rust integration tests |
-| The small project | the notes app with ~16 steps (`docs`, `openapi`, `go-lint`, `tidy`, `arch`, `go-test`, `biome`, `tsc`, `vitest`, `knip`, `e2e`, …) | shadow-mode comparison and a real end-to-end run in M1 part 3 |
-
-Known state of the example (`example/EXAMPLE.md`): `openapi`, `migrations`, `client`, `suppressions`, `biome`, `tsc`, `vitest`, `knip` passed; `docs`, `arch`, `go-test`, `tidy`, `sized-tests` fail for example-only reasons; `e2e` needs Chromium outside the sandbox. For vouch this is fine: the shadow comparison is about *which* checks run, and the real runs use a mix of passing and failing steps on purpose.
-
-Agents never change `example/` in place: they clone it to `/tmp/claude/vouch/example-<task>/` and work there. `example/` goes into vouch's `.gitignore`.
+The bash gate of the first adopting repository (runner with a `steps_for` path table, record and judge, `pre-commit` and `reference-transaction` hooks, a gate test script) was the reference for behaviour vouch must match or improve. It was used to write `fixtures/example/` (`vouch.toml`, `gen.py`, `shadow.py`) and to port the gate cases to vouch's Rust integration tests. The example's checks pass or fail for example-only reasons; for vouch this is fine: the shadow comparison is about *which* checks run, and the real runs use a mix of passing and failing steps on purpose. `e2e` needs Chromium outside the sandbox.
 
 ## Decisions (user, 2026-12-08)
 

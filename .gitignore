@@ -1,6 +1,3 @@
-# Separate git repository, reference only
-/example/
-
 # Build output
 target/
 

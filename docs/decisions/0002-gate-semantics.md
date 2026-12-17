@@ -9,3 +9,4 @@
   4. `needs` is not in v1; only `after` orders checks.
   5. No bootstrap special case: with per-check fingerprints, the first merge needs one full run; `vouch hooks install` says so.
 - **Consequences:** removing a check takes two steps (drop it on the protected branch first); the config of the protected branch must be readable from its commit (`git show`), not from the checkout.
+- **Exception:** a check that is one file of a glob (`docs/plan/future.md`, item 7) is dropped in one step by deleting the file, because the check is the file and the deletion shows in the diff.

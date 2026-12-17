@@ -3,9 +3,8 @@
 
   python3 fixtures/example/shadow.py <clone> <vouch binary> [--limit N] [--fixture <vouch.toml>] [-v]
 
-<clone> is a throwaway clone of the example (knowledge-fabric), clean and
-outside the vouch repository: the script refuses the example/ of the vouch
-checkout. It never changes <clone>: it works in a temporary clone of it that is
+<clone> is a throwaway clone of the example, clean and
+outside the vouch repository: the script refuses a clone inside it. It never changes <clone>: it works in a temporary clone of it that is
 removed at exit. --fixture compares another config than
 fixtures/example/vouch.toml (a mutated copy, to see the comparison fail).
 Standard library only; no check of the example is run.

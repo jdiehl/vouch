@@ -88,21 +88,21 @@ src/main.rs: run test (src/**)
 
 `vouch run` writes the record, so an agent whose sandbox denies writes to it (see the deny rules below) must run it outside the sandbox: a record write failure exits 2. In Claude Code, allow `Bash(vouch run --dir *)` as a permission rule and let it run outside the sandbox; `--dir` is always the last argument, so the rule allows no other trailing option. `status`, `plan`, `which` and the hooks only read the record and work inside the sandbox.
 
-## Adopting vouch in knowledge-fabric
+## Adopting vouch in a repository with a bash gate
 
-Adoption happens in the knowledge-fabric repository, not in this one; `fixtures/example/` is a trimmed copy of its checks used as proof. `<kf>` is the checkout.
+Adoption happens in the adopting repository, not in this one; `fixtures/example/` is a trimmed copy of the first adopting repository's checks used as proof. `<repo>` is the checkout.
 
 1. Install: `cargo install --path .` in this repository.
-2. Generate the config to a temporary file: `python3 fixtures/example/gen.py <kf> /tmp/claude/vouch/kf.toml`. `gen.py` holds the example's hand-written table of which path selects which checks; a difference found in step 3 is fixed by editing that table in `gen.py` and rerunning it, not by editing the output.
-3. Compare it with the bash runner on a clean clone of knowledge-fabric outside this repository (`shadow.py` refuses a dirty clone): `python3 fixtures/example/shadow.py <clean clone> <vouch binary> --fixture /tmp/claude/vouch/kf.toml`. Every difference is listed; a check that only bash selects is a wrong pass and must be fixed before going on.
-4. Add to `/tmp/claude/vouch/kf.toml` a `[versions]` section, for example `go = "go version"` and `node = "node --version"`, so a toolchain update reruns the checks.
-5. Put the checked config into the repository: copy it to `<kf>/vouch.toml`, commit it on a branch and run `vouch run --dir <kf>` there (outside the sandbox). Then fast-forward `main`, or commit on `main` before the hooks exist and run `vouch run` once. Without a `vouch.toml` at the tip of `main`, `pre-commit` refuses and `vouch doctor` reports a problem.
-6. `vouch hooks install --dir <kf>`, outside the sandbox.
+2. Generate the config to a temporary file: `python3 fixtures/example/gen.py <repo> /tmp/claude/vouch/repo.toml`. `gen.py` holds the example's hand-written table of which path selects which checks; a difference found in step 3 is fixed by editing that table in `gen.py` and rerunning it, not by editing the output.
+3. Compare it with the bash runner on a clean clone of the repository outside this repository (`shadow.py` refuses a dirty clone): `python3 fixtures/example/shadow.py <clean clone> <vouch binary> --fixture /tmp/claude/vouch/repo.toml`. Every difference is listed; a check that only bash selects is a wrong pass and must be fixed before going on.
+4. Add to `/tmp/claude/vouch/repo.toml` a `[versions]` section, for example `go = "go version"` and `node = "node --version"`, so a toolchain update reruns the checks.
+5. Put the checked config into the repository: copy it to `<repo>/vouch.toml`, commit it on a branch and run `vouch run --dir <repo>` there (outside the sandbox). Then fast-forward `main`, or commit on `main` before the hooks exist and run `vouch run` once. Without a `vouch.toml` at the tip of `main`, `pre-commit` refuses and `vouch doctor` reports a problem.
+6. `vouch hooks install --dir <repo>`, outside the sandbox.
 7. Add the deny rules for agents, as sandbox write denies and as `Edit` deny rules (spec section 9, "Record trust"). In the main checkout the common dir is `.git`. No write to:
    - `<git-common-dir>/vouch`, `<git-common-dir>/hooks`, `<git-common-dir>/config` and `<git-common-dir>/config.worktree`;
    - `<git-common-dir>/worktrees/*/config.worktree`;
    - the directory that `git config vouch.recordDir` names, if it is set (it moves the record).
-8. `vouch doctor --dir <kf>` must print no problem.
+8. `vouch doctor --dir <repo>` must print no problem.
 
 Agents then cannot write the common git config (no `git push -u`, `git branch -u`); a human or the orchestrator does that.
 
