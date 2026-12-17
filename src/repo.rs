@@ -62,15 +62,30 @@ fn all_git_env(present: impl Iterator<Item = OsString>) -> Vec<OsString> {
         .collect()
 }
 
+/// Remove every variable that begins with `GIT_` from `cmd`'s environment.
+pub fn clear_all_git_env(cmd: &mut Command) {
+    clear_git_env(cmd);
+    for var in all_git_env(std::env::vars_os().map(|(k, _)| k)) {
+        cmd.env_remove(var);
+    }
+}
+
+/// The value of one of the variables a hook keeps (see [`set_hook_env`]);
+/// `None` outside a hook or when git did not set it.
+pub fn hook_var(name: &str) -> Option<OsString> {
+    HOOK_ENV
+        .get()?
+        .iter()
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v.clone())
+}
+
 /// A git command in `dir`, immune to the caller's git environment and to
 /// forged files that hide a commit's parents (grafts, a commit-graph).
 /// Every git call of vouch starts here.
 pub fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    clear_git_env(&mut cmd);
-    for var in all_git_env(std::env::vars_os().map(|(k, _)| k)) {
-        cmd.env_remove(var);
-    }
+    clear_all_git_env(&mut cmd);
     // Replace refs and a graft file must not change what a commit contains.
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
     cmd.env("GIT_GRAFT_FILE", "/dev/null");

@@ -2,6 +2,7 @@
 
 use crate::config::Config;
 use crate::excerpt::{one_line, OUTPUT_BYTES};
+use crate::export;
 use crate::fingerprint::{is_computed_error, Fingerprinter, Memo, Source};
 use crate::hint::FAILED_TEXT;
 use crate::record::{Loaded, Record};
@@ -61,33 +62,13 @@ fn git_out(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
 
 use crate::refname::resolve_commit;
 
-/// A plain export of `commit` in a temporary directory, for `computed`
-/// commands: a temporary index, then checkout-index.
-fn export_commit(root: &Path, commit: &str) -> Result<tempfile::TempDir, String> {
-    let idx_dir = tempfile::tempdir().map_err(|e| format!("cannot create a temp dir: {e}"))?;
-    let idx = idx_dir.path().join("index");
-    let out = tempfile::tempdir().map_err(|e| format!("cannot create a temp dir: {e}"))?;
-    let o = git(root)
-        .args(["read-tree", commit])
-        .env("GIT_INDEX_FILE", &idx)
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if !o.status.success() {
-        return Err(format!("cannot read the tree of {commit}"));
-    }
-    let o = git(root)
-        .args([
-            "checkout-index",
-            "-a",
-            &format!("--prefix={}/", out.path().display()),
-        ])
-        .env("GIT_INDEX_FILE", &idx)
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if !o.status.success() {
-        return Err(format!("cannot export {commit}"));
-    }
-    Ok(out)
+/// Whether any check of the configs has a `computed` command.
+fn has_computed(local: &Config, protected: Option<&Config>) -> bool {
+    local
+        .check
+        .values()
+        .chain(protected.into_iter().flat_map(|p| p.check.values()))
+        .any(|c| c.computed.is_some())
 }
 
 /// Judge `rev` against the union of its own `vouch.toml` and the protected
@@ -166,13 +147,8 @@ pub fn judge_with_local(
 
     // `computed` commands run in an export of the commit; no export is made
     // when no check has one.
-    let needs_export = local
-        .check
-        .values()
-        .chain(protected.iter().flat_map(|p| p.check.values()))
-        .any(|c| c.computed.is_some());
-    let export = if needs_export {
-        Some(export_commit(root, &commit)?)
+    let export = if has_computed(&local, protected.as_ref()) {
+        Some(export::commit(root, &commit)?)
     } else {
         None
     };
@@ -233,16 +209,35 @@ pub fn judge_index(
         return Err(format!("no vouch.toml staged or on {branch}"));
     }
     let local = local.unwrap_or_default();
+    // `computed` commands of the index run in an export of it.
+    let export = if has_computed(&local, protected.as_ref()) {
+        Some(export::index(root)?)
+    } else {
+        None
+    };
     let mut idx = Fingerprinter::new(root, Source::Index { index_file: None })?;
+    if let Some(e) = &export {
+        idx = idx.with_export(e.path());
+    }
     let mut wt = Fingerprinter::new(root, Source::Worktree)?;
     let mut differing = Vec::new();
     let mut compare = |cfg: &Config, name_suffix: &str| -> Result<(), String> {
+        let interrupted = || -> Result<(), String> {
+            if run::SIGNALLED.load(Ordering::SeqCst) {
+                Err("interrupted".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        interrupted()?;
         let si = idx.shared(cfg)?;
+        interrupted()?;
         let sw = wt.shared(cfg)?;
         for (n, c) in &cfg.check {
             if c.run.is_none() {
                 continue;
             }
+            interrupted()?;
             if idx.check(&si, c) != wt.check(&sw, c) {
                 differing.push(format!("{n}{name_suffix}"));
             }

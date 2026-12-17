@@ -113,7 +113,22 @@ fn short(oid: &str) -> &str {
     &oid[..oid.len().min(7)]
 }
 
-/// Record the decision (best effort) and print a refusal.
+/// Set once a refusal was printed: the hook says it once.
+static REFUSAL_PRINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set once `conclude` has recorded a decision: its exit code is the answer,
+/// whatever signal comes later.
+static DECIDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Print a refusal; every refusal goes through here.
+fn print_refusal(reason: &str) {
+    REFUSAL_PRINTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    eprintln!("vouch: refused: {reason}");
+}
+
+/// Record the decision (best effort) and print a refusal. Returns whether the
+/// update is refused: a signal that came while the hook decided makes it so,
+/// whatever the decision was, and the event says what the exit code says.
 fn conclude(
     ctx: &Ctx,
     hook: &str,
@@ -121,13 +136,15 @@ fn conclude(
     old: &str,
     new: Option<&str>,
     result: &Result<(), String>,
-) {
+) -> bool {
+    let interrupted = crate::run::SIGNALLED.load(std::sync::atomic::Ordering::SeqCst);
     let (decision, reason) = match result {
+        Ok(()) if interrupted => ("refused", "interrupted".to_string()),
         Ok(()) => ("allowed", String::new()),
         Err(r) => ("refused", r.clone()),
     };
     if !reason.is_empty() {
-        eprintln!("vouch: refused: {reason}");
+        print_refusal(&reason);
         // A `git merge --ff-only` or `git pull` that fast-forwards the checked
         // out branch has already updated the index and the work tree when this
         // hook refuses the ref. `git reset --merge` would also drop an
@@ -168,6 +185,8 @@ fn conclude(
             &Event::gate(&wt, hook, git_ref, old, new, decision, &reason),
         );
     }
+    DECIDED.store(true, std::sync::atomic::Ordering::SeqCst);
+    decision == "refused"
 }
 
 /// `packed-refs` holds `old` for `refs/heads/<branch>`: the deletion of the
@@ -498,7 +517,7 @@ pub fn reference_transaction(state: &str) -> ExitCode {
     {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("vouch: refused: {e}");
+            print_refusal(&e);
             return ExitCode::from(1);
         }
     };
@@ -524,8 +543,7 @@ pub fn reference_transaction(state: &str) -> ExitCode {
                 Err(e) => Err(e.clone()),
             }
         };
-        conclude(&ctx, "reference-transaction", r, old, Some(new), &result);
-        if result.is_err() {
+        if conclude(&ctx, "reference-transaction", r, old, Some(new), &result) {
             code = ExitCode::from(1);
         }
     }
@@ -538,7 +556,7 @@ pub fn pre_commit() -> ExitCode {
     let ctx = match context(true) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("vouch: refused: {e}");
+            print_refusal(&e);
             return ExitCode::from(1);
         }
     };
@@ -551,8 +569,7 @@ pub fn pre_commit() -> ExitCode {
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let result = pre_commit_decide(&ctx, &old);
-    conclude(&ctx, "pre-commit", &protected_ref, &old, None, &result);
-    if result.is_err() {
+    if conclude(&ctx, "pre-commit", &protected_ref, &old, None, &result) {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
@@ -620,14 +637,27 @@ fn pre_commit_decide(ctx: &Ctx, _old: &str) -> Result<(), String> {
 
 /// `vouch hook <name> [args]`.
 pub fn run_hook(name: &str, args: &[String]) -> ExitCode {
-    match name {
+    // A signal ends a running `computed` command and its export is removed
+    // as the hook returns; the update is refused, never accepted.
+    crate::run::install_signal_handlers();
+    let code = match name {
         "reference-transaction" => reference_transaction(args.first().map_or("", String::as_str)),
         "pre-commit" => pre_commit(),
         other => {
             eprintln!("vouch: unknown hook {other}");
-            ExitCode::from(2)
+            return ExitCode::from(2);
         }
+    };
+    // Where `conclude` decided, its code stands: the event says the same.
+    if !DECIDED.load(std::sync::atomic::Ordering::SeqCst)
+        && crate::run::SIGNALLED.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        if !REFUSAL_PRINTED.load(std::sync::atomic::Ordering::SeqCst) {
+            print_refusal("interrupted");
+        }
+        return ExitCode::from(1);
     }
+    code
 }
 
 #[cfg(test)]

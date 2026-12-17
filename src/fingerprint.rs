@@ -2,7 +2,7 @@
 //! its input files, taken from the work tree, the index or a commit.
 
 use crate::config::{Check, Config, PathMatcher};
-use crate::process::{run_sh, Output, Status};
+use crate::process::{run_sh, run_sh_export, Output, Status};
 use crate::repo::git;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -218,6 +218,8 @@ pub struct Fingerprinter {
     entries: BTreeMap<String, Entry>,
     resolved: HashMap<String, Resolved>,
     computed_dir: PathBuf,
+    /// `computed_dir` is an export, a repository of its own.
+    computed_in_export: bool,
     computed_cache: HashMap<String, Result<Vec<String>, String>>,
     env: HashMap<OsString, OsString>,
     command_timeout: Duration,
@@ -401,6 +403,7 @@ impl Fingerprinter {
             Source::Commit { export_dir, .. } => export_dir.clone(),
             _ => root.to_path_buf(),
         };
+        let computed_in_export = matches!(source, Source::Commit { .. });
         Ok(Fingerprinter {
             root: root.to_path_buf(),
             source,
@@ -410,6 +413,7 @@ impl Fingerprinter {
             entries,
             resolved: HashMap::new(),
             computed_dir,
+            computed_in_export,
             computed_cache: HashMap::new(),
             env: std::env::vars_os().collect(),
             command_timeout: COMMAND_TIMEOUT,
@@ -569,6 +573,14 @@ impl Fingerprinter {
     /// Replace the environment `[env]` reads (default: this process's).
     pub fn with_env(mut self, env: HashMap<OsString, OsString>) -> Fingerprinter {
         self.env = env;
+        self
+    }
+
+    /// Run the `computed` commands in `dir`, an export of this source (a
+    /// repository of its own) and not in the work tree.
+    pub fn with_export(mut self, dir: &Path) -> Fingerprinter {
+        self.computed_dir = dir.to_path_buf();
+        self.computed_in_export = true;
         self
     }
 
@@ -1030,7 +1042,11 @@ impl Fingerprinter {
     }
 
     fn run_computed(&self, cmd: &str) -> Result<Vec<String>, String> {
-        let o: Output = run_sh(cmd, &self.computed_dir, self.command_timeout, false)?;
+        let o: Output = if self.computed_in_export {
+            run_sh_export(cmd, &self.computed_dir, self.command_timeout)?
+        } else {
+            run_sh(cmd, &self.computed_dir, self.command_timeout, false)?
+        };
         match o.status {
             Status::Exit(0) => {}
             Status::Exit(c) => {

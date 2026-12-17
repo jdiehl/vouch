@@ -7,6 +7,7 @@ mod config;
 #[allow(dead_code)]
 mod events;
 mod excerpt;
+mod export;
 mod file;
 #[allow(dead_code)]
 mod fingerprint;

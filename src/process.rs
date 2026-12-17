@@ -1,11 +1,11 @@
 //! Run a shell command in its own process group with a timeout.
 
-use crate::repo::clear_git_env;
+use crate::repo::{clear_all_git_env, clear_git_env};
 use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,14 +53,26 @@ pub fn run_sh_capped(
 }
 
 /// The process groups of the commands that are running now.
-pub struct Registry(Mutex<Vec<libc::pid_t>>);
+/// Once the registry was told to terminate or kill, a group that is added
+/// later gets the same signal at once: a command that starts in the moment of
+/// a Ctrl-C does not outlive it.
+pub struct Registry(Mutex<Vec<libc::pid_t>>, AtomicU8);
 
-static LIVE: Registry = Registry(Mutex::new(Vec::new()));
+static LIVE: Registry = Registry::new();
 
 impl Registry {
+    const fn new() -> Registry {
+        Registry(Mutex::new(Vec::new()), AtomicU8::new(0))
+    }
+
     fn add(&self, pgid: libc::pid_t) {
         if let Ok(mut s) = self.0.lock() {
             s.push(pgid);
+            match self.1.load(Ordering::SeqCst) {
+                0 => {}
+                1 => signal_group(pgid, libc::SIGTERM),
+                _ => signal_group(pgid, libc::SIGKILL),
+            }
         }
     }
 
@@ -70,22 +82,24 @@ impl Registry {
         }
     }
 
-    fn signal_all(&self, sig: libc::c_int) {
+    /// SIGTERM to every live group.
+    pub fn terminate_all(&self) {
         if let Ok(s) = self.0.lock() {
+            self.1.store(1, Ordering::SeqCst);
             for pgid in s.iter() {
-                signal_group(*pgid, sig);
+                signal_group(*pgid, libc::SIGTERM);
             }
         }
     }
 
-    /// SIGTERM to every live group.
-    pub fn terminate_all(&self) {
-        self.signal_all(libc::SIGTERM);
-    }
-
     /// SIGKILL to every live group.
     pub fn kill_all(&self) {
-        self.signal_all(libc::SIGKILL);
+        if let Ok(s) = self.0.lock() {
+            self.1.store(2, Ordering::SeqCst);
+            for pgid in s.iter() {
+                signal_group(*pgid, libc::SIGKILL);
+            }
+        }
     }
 }
 
@@ -100,6 +114,13 @@ pub fn kill_all() {
     LIVE.kill_all();
 }
 
+/// Like [`run_sh`] for a command that runs in an export (a repository of its
+/// own): every variable that begins with `GIT_` is removed, so git in the
+/// command finds the export and no other repository.
+pub fn run_sh_export(script: &str, cwd: &Path, timeout: Duration) -> Result<Output, String> {
+    run_sh_with(&LIVE, script, cwd, timeout, false, None, true)
+}
+
 fn run_sh_in(
     registry: &Registry,
     script: &str,
@@ -108,13 +129,29 @@ fn run_sh_in(
     merge_stderr: bool,
     cap: Option<usize>,
 ) -> Result<Output, String> {
+    run_sh_with(registry, script, cwd, timeout, merge_stderr, cap, false)
+}
+
+fn run_sh_with(
+    registry: &Registry,
+    script: &str,
+    cwd: &Path,
+    timeout: Duration,
+    merge_stderr: bool,
+    cap: Option<usize>,
+    all_git: bool,
+) -> Result<Output, String> {
     let script = if merge_stderr {
         format!("exec 2>&1\n{script}")
     } else {
         script.to_string()
     };
     let mut cmd = Command::new("sh");
-    clear_git_env(&mut cmd);
+    if all_git {
+        clear_all_git_env(&mut cmd);
+    } else {
+        clear_git_env(&mut cmd);
+    }
     cmd.arg("-c")
         .arg(&script)
         .current_dir(cwd)
@@ -397,7 +434,7 @@ mod tests {
 
     #[test]
     fn terminate_all_kills_registered_groups() {
-        static REG: Registry = Registry(Mutex::new(Vec::new()));
+        static REG: Registry = Registry::new();
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("pid");
         let script = format!("sleep 900 & echo $! > {}; sleep 900", pidfile.display());
