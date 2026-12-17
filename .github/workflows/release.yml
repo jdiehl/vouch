@@ -1,0 +1,205 @@
+name: release
+
+# Builds the release archives when a version tag is pushed and publishes them
+# as a GitHub release. Nothing else starts this workflow.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+# bash with -e -o pipefail, so a failing command in a pipeline fails the step.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: verify tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Tag must equal v + the version in Cargo.toml
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n '/^\[package\]/,/^\[/{s/^version *= *"\(.*\)"[[:space:]]*$/\1/p;}' Cargo.toml | head -n 1)"
+          if [ -z "$version" ]; then
+            echo "error: no package version found in Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "$TAG" != "v${version}" ]; then
+            echo "error: tag '${TAG}' does not match Cargo.toml version '${version}' (expected tag 'v${version}')" >&2
+            exit 1
+          fi
+          echo "tag ${TAG} matches Cargo.toml version ${version}"
+
+      - name: Cargo.lock must be up to date
+        run: cargo fetch --locked
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          # The older Ubuntu image keeps the glibc requirement low (22.04 has
+          # glibc 2.35). GitHub retires the 22.04 runners on 17 April 2027
+          # (planned failures from 23 March 2027): by then these two builds
+          # must run in an ubuntu:22.04 container on 24.04 runners, or accept
+          # glibc 2.39.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The runner builds natively for the target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustc -vV
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          if [ "$host" != "$TARGET" ]; then
+            echo "error: runner host '${host}' is not the target '${TARGET}'" >&2
+            exit 1
+          fi
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Package
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="vouch-${TAG}-${TARGET}"
+          mkdir -p "dist/${name}"
+          cp "target/${TARGET}/release/vouch" LICENSE README.md "dist/${name}/"
+          tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+          ls -l dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    name: publish release
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
+        run: |
+          cd dist
+          count="$(ls vouch-*.tar.gz | wc -l | tr -d ' ')"
+          if [ "$count" != "4" ]; then
+            echo "error: expected 4 archives, found ${count}" >&2
+            ls -l
+            exit 1
+          fi
+          shasum -a 256 vouch-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create the release as a draft, upload, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          # Releases of this tag: "<id> <draft>" per line.
+          releases() {
+            gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+              | jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | "\(.id) \(.draft)"'
+          }
+
+          # The tag must still point at the commit that was built. The commits
+          # endpoint resolves a tag to its commit, annotated or not. An API
+          # error or an empty answer fails too.
+          check_tag() {
+            local now
+            now="$(gh api "repos/${GH_REPO}/commits/tags/${TAG}" --jq .sha)" || {
+              echo "error: cannot resolve ${TAG}" >&2
+              return 1
+            }
+            if [ -z "$now" ]; then
+              echo "error: cannot resolve ${TAG}: empty answer" >&2
+              return 1
+            fi
+            if [ "$now" != "$SHA" ]; then
+              echo "error: ${TAG} moved from ${SHA} to ${now}" >&2
+              return 1
+            fi
+          }
+
+          check_tag
+
+          # A leftover draft of a failed run is removed; a published release is never touched.
+          existing="$(releases)"
+          while read -r id draft; do
+            [ -n "$id" ] || continue
+            if [ "$draft" = "true" ]; then
+              echo "removing leftover draft release ${id} of ${TAG}"
+              gh api -X DELETE "repos/${GH_REPO}/releases/${id}"
+            else
+              echo "error: release ${TAG} is already published; not touching it" >&2
+              exit 1
+            fi
+          done <<< "$existing"
+
+          flags=()
+          case "$TAG" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+
+          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS \
+            --draft --verify-tag --generate-notes --title "$TAG" "${flags[@]}"
+
+          id="$(releases | awk '$2 == "true" { id = $1 } END { print id }')"
+          if [ -z "$id" ]; then
+            echo "error: the draft release of ${TAG} was not found" >&2
+            exit 1
+          fi
+          check_tag
+          gh api -X PATCH "repos/${GH_REPO}/releases/${id}" -F draft=false

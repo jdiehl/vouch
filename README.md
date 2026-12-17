@@ -8,11 +8,32 @@ Format and rules: `docs/specs/vouch.md`. Why: `docs/brief.md`.
 
 ## Install
 
+From GitHub (https://github.com/jdiehl/vouch), with a Rust toolchain and git installed:
+
 ```sh
-cargo install --path .
+cargo install --locked --git https://github.com/jdiehl/vouch
 ```
 
-This puts one `vouch` binary into `~/.cargo/bin`, used by every repository that has a `vouch.toml`. `vouch hooks install` pins the absolute path of the binary that runs it into the hooks, and a hook whose pinned binary is missing refuses. If the binary moves, or you installed the hooks with a build from `target/`, rerun `vouch hooks install` with the installed binary.
+This builds the current `main`. Once a release exists, pin it with `--tag v<version>` (for example `--tag v0.2.0`). To build from a clone instead: `git clone https://github.com/jdiehl/vouch`, then `cargo install --locked --path .` inside it.
+
+Or, if the releases page of this repository lists a release, download its archive and `SHA256SUMS`. Archives exist for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`; there is no Windows build. The Linux archives are built on Ubuntu 22.04 and need glibc 2.35 or newer.
+
+```sh
+grep "vouch-<tag>-<target>.tar.gz" SHA256SUMS | shasum -a 256 -c   # archive and SHA256SUMS in one folder; sha256sum -c where shasum is missing
+tar -xzf vouch-<tag>-<target>.tar.gz
+cp vouch-<tag>-<target>/vouch ~/.local/bin/    # any folder on the PATH
+vouch hooks install                            # again, in every repository with the gate
+```
+
+The macOS builds are not signed: a binary downloaded with a browser may be quarantined, and `xattr -d com.apple.quarantine vouch` removes the mark (files fetched with `curl` carry none).
+
+To update, run the same `cargo install` command again (from a clone, `git pull` first); cargo reinstalls when the source changed, and `--force` makes it rebuild when it reports the package as already installed. If you installed with `--tag v0.2.0`, name the newer tag. With an archive, replace the binary. Then run `vouch hooks install` in each repository that uses the gate.
+
+One `vouch` binary is used by every repository that has a `vouch.toml`; `cargo install` puts it into `~/.cargo/bin`. `vouch hooks install` pins the absolute path of the binary that runs it into the hooks, and a hook whose pinned binary is missing refuses. If the binary moves, or you installed the hooks with a build from `target/`, rerun `vouch hooks install` with the installed binary.
+
+### Releasing
+
+A release is built by `.github/workflows/release.yml` when a tag `v*` is pushed. To release: raise `version` in `Cargo.toml` and the matching entry in `Cargo.lock`, commit, tag `v<version>` (for example `v0.2.0`; a suffix such as `v0.2.0-rc.1` makes a pre-release) and push the tag. The workflow fails when the tag differs from `v` plus the `Cargo.toml` version or when `Cargo.lock` is out of date, tests and builds the four targets, and publishes the archives with `SHA256SUMS` only if all of them succeeded. A rerun replaces a leftover draft and never touches a published release.
 
 ## Quick start
 

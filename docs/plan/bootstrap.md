@@ -100,6 +100,7 @@ Spec: `docs/specs/vouch.md` (RF-AUD-*, RF-REC-3, RF-EXP-*, RF-STG-1, RF-CLI-2, R
 | I-25 | Export (a): building the export as a small git repository (steps of section 2), `computed` in it for `status <ref>` and `pre-commit`, config allow list, shapes — not done | AC-17 (passes), AC-18, AC-26 (`status`, `pre-commit`), AC-27 (the test sets the quarantine variables of the push itself), AC-28 (shapes) | I-21 |
 | I-26 | Export (b): `computed failed` reasons, partial-clone error, leftover export removal in `prune` — not done | AC-17 (`computed failed`), AC-28 (partial clone, leftovers) | I-25 |
 | I-27 | `vouch run --staged` and the new `pre-commit`, `[env]` names with `GIT_` — not done | AC-19, AC-20, AC-26 (`run --staged`), AC-30 | I-24, I-26 |
+| I-28 | Release workflow: `.github/workflows/release.yml` builds, tests and packages four targets on native runners when a `v*` tag is pushed, checks tag against `Cargo.toml` version, publishes archives with `SHA256SUMS` as one release (draft, upload, publish); README install and releasing notes — done | — | — |
 
 Every branch that changes the scheduler, fingerprinting, record or hooks gets the Opus review before merge (the skill's rule for check scripts applies here to the whole product).
 
