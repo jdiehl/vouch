@@ -8,7 +8,7 @@ Format and rules: `docs/specs/vouch.md`. Why: `docs/brief.md`.
 
 ## Install
 
-From GitHub (https://github.com/jdiehl/vouch), with a Rust toolchain and git installed:
+From GitHub (https://github.com/jdiehl/vouch), with a Rust toolchain and git 2.44 or later installed (an older git ignores `GIT_NO_LAZY_FETCH`, so a partial clone would fetch missing objects while vouch reads it; `vouch doctor` reports an older git):
 
 ```sh
 cargo install --locked --git https://github.com/jdiehl/vouch

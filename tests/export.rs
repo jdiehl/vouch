@@ -596,9 +596,7 @@ fn the_export_itself_makes_no_lazy_fetch_into_a_partial_clone() {
     let o = vouch(&cl, &["run"]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     f.arm();
-    // A commit whose blobs this clone lacks: judging it must not fetch. This
-    // covers the export's own git calls; other calls of `status` on a partial
-    // clone are not part of what this test shows.
+    // A commit whose blobs this clone lacks: judging it must not fetch.
     let before = snapshot(&cl);
     let o = vouch(&cl, &["status", "origin/far"]);
     assert_ne!(code(&o), 0, "{}{}", out(&o), err(&o));
@@ -918,6 +916,11 @@ fn a_failing_smudge_filter_is_an_error_not_a_pass() {
         err(&o).contains("smudge filter up failed"),
         "{}{}",
         out(&o),
+        err(&o)
+    );
+    assert!(
+        err(&o).contains("vouch requires every smudge filter of the repository to succeed"),
+        "{}",
         err(&o)
     );
     assert_same(&before, &snapshot(&d));
@@ -1445,4 +1448,356 @@ fn a_command_that_survives_the_signal_and_succeeds_does_not_let_the_ref_gate_all
     let ev = out(&vouch(&d, &["events"]));
     assert!(ev.contains("decision=refused"), "{ev}");
     assert!(!ev.contains("decision=allowed"), "{ev}");
+}
+
+const COMPUTED_FAILS: &str = "echo noise >&2; echo one >&2; echo two >&2; echo boom >&2; exit 3";
+
+// Requirement: RF-EXP-3
+#[test]
+fn a_failing_computed_command_is_missing_with_its_reason_in_status_json_and_the_gate() {
+    let f = fx(COMPUTED_FAILS);
+    let d = f.d().to_path_buf();
+    // The commit and the staged change have their passes; only the export
+    // fails once the command is armed.
+    stage_passed(&f, "two\n");
+    f.arm();
+    let reason = "computed failed (exit 3): one / two / boom";
+
+    let o = vouch(&d, &["status", "HEAD"]);
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+    assert!(
+        out(&o).contains(&format!("missing   c commit config: {reason}")),
+        "{}",
+        out(&o)
+    );
+
+    let o = vouch(&d, &["status", "HEAD", "--json"]);
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+    let v: serde_json::Value = serde_json::from_str(out(&o).trim()).unwrap();
+    assert_eq!(v["checks"][0]["outcome"], "missing", "{v}");
+    assert_eq!(v["checks"][0]["reason"], reason, "{v}");
+    assert!(v["checks"][0]["fp"].is_null(), "{v}");
+
+    let o = pre_commit(&d, &[]);
+    assert_eq!(code(&o), 1, "{}", err(&o));
+    assert!(err(&o).contains(reason), "{}", err(&o));
+}
+
+// Requirement: RF-EXP-3
+#[test]
+fn a_failing_computed_command_fails_the_check_in_run_and_records_nothing() {
+    let f = fx("true");
+    let d = f.d().to_path_buf();
+    f.run_ok();
+    let cfg = config(f.aux.path(), "true").replace("echo a.txt", "echo boom >&2; exit 3");
+    write(&d, "vouch.toml", &cfg);
+    let o = vouch(&d, &["run"]);
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+    let all = format!("{}{}", out(&o), err(&o));
+    let line = all
+        .lines()
+        .find(|l| l.split_whitespace().take(2).eq(["fail", "c"]))
+        .unwrap_or_else(|| panic!("no fail line of c: {all}"));
+    assert!(line.ends_with("computed failed (exit 3): boom"), "{line}");
+    // Not recorded: the record holds only the line of the earlier pass.
+    let record = std::fs::read_to_string(d.join(".git/vouch/record.jsonl")).unwrap();
+    assert_eq!(record.lines().count(), 1, "{record}");
+}
+
+/// A partial clone of the repository of `f`: blobs are fetched on demand from
+/// `srv`, `main` is checked out. `origin/far` changes `a.txt` and, with
+/// `far_toml`, `vouch.toml`, so those blobs are missing.
+fn partial_clone(f: &Fx, far_toml: bool) -> PathBuf {
+    let d = f.d().to_path_buf();
+    let aux = f.aux.path().to_path_buf();
+    let srv = aux.join("srv.git");
+    git(&d, &["checkout", "-q", "-b", "far"]);
+    write(&d, "a.txt", "far\n");
+    if far_toml {
+        let t = std::fs::read_to_string(d.join("vouch.toml")).unwrap();
+        write(&d, "vouch.toml", &format!("{t}\n# far\n"));
+    }
+    git(&d, &["commit", "-q", "-am", "far"]);
+    // `far` has its pass, so only a failing export can make the gate refuse it.
+    f.run_ok();
+    git(&d, &["checkout", "-q", "main"]);
+    git(&d, &["clone", "-q", "--bare", ".", srv.to_str().unwrap()]);
+    git(&srv, &["config", "uploadpack.allowFilter", "true"]);
+    git(&srv, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    let cl = aux.join("cl");
+    git(
+        &aux,
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &format!("file://{}", srv.display()),
+            cl.to_str().unwrap(),
+        ],
+    );
+    git(&cl, &["checkout", "-q", "main"]);
+    git(&cl, &["config", "commit.gpgsign", "false"]);
+    git(&cl, &["config", "maintenance.auto", "false"]);
+    git(&cl, &["config", "gc.auto", "0"]);
+    let o = vouch(&cl, &["hooks", "install"]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let o = vouch(&cl, &["run"]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    // The clone gets the pass of `far` too.
+    let full = std::fs::read_to_string(d.join(".git/vouch/record.jsonl")).unwrap();
+    let rec = cl.join(".git/vouch/record.jsonl");
+    let mut text = std::fs::read_to_string(&rec).unwrap();
+    text.push_str(&full);
+    std::fs::write(&rec, text).unwrap();
+    cl
+}
+
+/// `vouch hook reference-transaction prepared` for `main` moving from `old`
+/// to `new`, as git calls it.
+fn ref_gate(d: &Path, old: &str, new: &str) -> Output {
+    let mut cmd = Command::new(BIN);
+    isolate(&mut cmd, &quiet_home());
+    cmd.args(["hook", "reference-transaction", "prepared"])
+        .current_dir(d)
+        .env("GIT_DIR", d.join(".git"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut ch = cmd.spawn().unwrap();
+    {
+        use std::io::Write;
+        ch.stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{old} {new} refs/heads/main\n").as_bytes())
+            .unwrap();
+    }
+    ch.wait_with_output().unwrap()
+}
+
+/// The object ids of the clone that are on disk: a lazy fetch adds a pack.
+fn pack_count(cl: &Path) -> usize {
+    std::fs::read_dir(cl.join(".git/objects/pack"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".pack"))
+        .count()
+}
+
+// Requirement: RF-EXP-1
+#[test]
+fn a_missing_blob_in_the_export_is_exit_2_naming_it_and_the_gate_refuses() {
+    let f = fx("git ls-files > @/ls; true");
+    let cl = partial_clone(&f, false);
+    f.arm();
+    let blob = git(&cl, &["rev-parse", "origin/far:a.txt"]);
+    let before = snapshot(&cl);
+    let packs = pack_count(&cl);
+    let o = vouch(&cl, &["status", "origin/far"]);
+    assert_eq!(code(&o), 2, "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains(&blob), "{}", err(&o));
+    assert!(!err(&o).contains("smudge"), "wrong cause: {}", err(&o));
+    assert_eq!(pack_count(&cl), packs, "a pack was fetched");
+    assert_same(&before, &snapshot(&cl));
+
+    // The reference gate judges the same commit, which has its pass, through
+    // an export. It allows the move in the full repository (control) and
+    // refuses it in the clone, naming the missing blob.
+    let old = git(&cl, &["rev-parse", "main"]);
+    let new = git(&cl, &["rev-parse", "origin/far"]);
+    let full = ref_gate(f.d(), &old, &new);
+    assert_eq!(code(&full), 0, "{}{}", out(&full), err(&full));
+    let o = ref_gate(&cl, &old, &new);
+    assert_ne!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains(&blob), "{}", err(&o));
+    assert_eq!(pack_count(&cl), packs, "a pack was fetched");
+}
+
+// Requirement: RF-EXP-1
+#[test]
+fn reading_the_config_of_a_ref_does_not_fetch_into_a_partial_clone() {
+    let f = fx("true");
+    let cl = partial_clone(&f, true);
+    let blob = git(&cl, &["rev-parse", "origin/far:vouch.toml"]);
+    let packs = pack_count(&cl);
+    let before = snapshot(&cl);
+    for args in [
+        vec!["status", "origin/far"],
+        vec!["status", "HEAD", "--against", "origin/far"],
+    ] {
+        let o = vouch(&cl, &args);
+        assert_eq!(code(&o), 2, "{args:?}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains(&blob), "{args:?}: {}", err(&o));
+        assert_eq!(pack_count(&cl), packs, "{args:?}: a pack was fetched");
+        assert_same(&before, &snapshot(&cl));
+    }
+}
+
+/// Set the modification time of `p` far in the past.
+fn age(p: &Path) {
+    let s = Command::new("touch")
+        .args(["-t", "202001010000"])
+        .arg(p)
+        .status()
+        .unwrap();
+    assert!(s.success());
+}
+
+// Requirement: RF-EXP-1
+#[test]
+fn prune_removes_leftover_exports_but_not_a_live_one_or_other_directories() {
+    let f = fx(WAITS);
+    let d = f.d().to_path_buf();
+    let tmp = f.aux.path().join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    stage_passed(&f, "two\n");
+    f.arm();
+    let env = [("TMPDIR", tmp.to_str().unwrap())];
+
+    // A killed run leaves its export with a free lock.
+    let mut killed = Command::new(BIN);
+    isolate(&mut killed, &quiet_home());
+    let mut killed = killed
+        .args(["status", "HEAD"])
+        .current_dir(&d)
+        .env("TMPDIR", &tmp)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&f.aux.path().join("pid"));
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    let dead: i32 = f.probe("pid").trim().parse().unwrap();
+    // SAFETY: stops the background process the killed command left.
+    unsafe { libc::kill(dead, libc::SIGKILL) };
+    let mut exports: Vec<PathBuf> = std::fs::read_dir(&tmp)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(exports.len(), 1, "{exports:?}");
+    let killed_export = exports.pop().unwrap();
+
+    // A running command holds its export.
+    std::fs::remove_file(f.aux.path().join("pid")).unwrap();
+    let mut live = Command::new(BIN);
+    isolate(&mut live, &quiet_home());
+    let mut live = live
+        .args(["status", "HEAD"])
+        .current_dir(&d)
+        .env("TMPDIR", &tmp)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&f.aux.path().join("pid"));
+    let live_export = std::fs::read_dir(&tmp)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| *p != killed_export)
+        .unwrap();
+
+    // Others: no lock file (a background process recreated the directory),
+    // a young one, a name that does not match, a symlink to a directory.
+    let no_lock = tmp.join("vouch-export-nolock");
+    std::fs::create_dir_all(no_lock.join(".git")).unwrap();
+    std::fs::write(no_lock.join("x"), "x").unwrap();
+    let young = tmp.join("vouch-export-young");
+    std::fs::create_dir_all(young.join(".git")).unwrap();
+    let other = tmp.join("other-dir");
+    std::fs::create_dir(&other).unwrap();
+    let target = f.aux.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("keep"), "x").unwrap();
+    let link = tmp.join("vouch-export-link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    // The link and its target are both old, and the target has no lock file:
+    // only not following the link keeps the target.
+    for p in [&killed_export, &live_export, &no_lock, &other, &target] {
+        age(p);
+    }
+    let s = Command::new("touch")
+        .args(["-h", "-t", "202001010000"])
+        .arg(&link)
+        .status()
+        .unwrap();
+    assert!(s.success());
+
+    let o = vouch_with(&d, &["prune"], &env);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(out(&o).contains("2 leftover export(s)"), "{}", out(&o));
+    assert!(!killed_export.exists(), "the killed export is left");
+    assert!(!no_lock.exists(), "the export without a lock file is left");
+    assert!(live_export.exists(), "a running export was removed");
+    assert!(young.exists(), "a young directory was removed");
+    assert!(other.exists(), "another directory was removed");
+    assert!(
+        link.symlink_metadata().is_ok() && target.join("keep").exists(),
+        "a symlink was followed"
+    );
+
+    // Once the command ended, its export goes.
+    // SAFETY: stops the background process of the live command.
+    let pid: i32 = f.probe("pid").trim().parse().unwrap();
+    live.kill().unwrap();
+    live.wait().unwrap();
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    age(&live_export);
+    let o = vouch_with(&d, &["prune", "--json"], &env);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let v: serde_json::Value = serde_json::from_str(out(&o).trim()).unwrap();
+    assert_eq!(v["pruned"]["exports_removed"], 1, "{v}");
+    assert!(!live_export.exists());
+}
+
+/// A `git` that reports `version` and otherwise runs the real one, in a
+/// directory that goes first in `PATH`.
+fn fake_git_path(aux: &Path, version: &str) -> std::ffi::OsString {
+    let real = real_git_dir().expect("the real git program");
+    let bin = aux.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("git");
+    write(
+        &bin,
+        "git",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'git version {version}'; exit 0; fi\nexec '{}' \"$@\"\n",
+            real.join("git").display()
+        ),
+    );
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut paths = vec![bin, real];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    std::env::join_paths(paths).unwrap()
+}
+
+// Requirement: RF-EXP-1
+#[test]
+fn doctor_reports_a_git_older_than_the_minimum_with_its_remedy() {
+    let f = fx("true");
+    let d = f.d().to_path_buf();
+    let doctor = |version: &str| {
+        let path = fake_git_path(f.aux.path(), version);
+        vouch_with(&d, &["doctor"], &[("PATH", path.to_str().unwrap())])
+    };
+
+    let o = doctor("2.44.0");
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(!out(&o).contains("older than"), "{}", out(&o));
+
+    for old in ["2.39.5", "2.34.1"] {
+        let o = doctor(old);
+        assert_eq!(code(&o), 1, "{old}: {}{}", out(&o), err(&o));
+        let line = out(&o)
+            .lines()
+            .find(|l| l.starts_with("problem: git "))
+            .unwrap_or_else(|| panic!("{old}: no git problem: {}", out(&o)))
+            .to_string();
+        assert!(line.contains(&old[..4]), "{line}");
+        assert!(line.contains("older than 2.44"), "{line}");
+        assert!(line.ends_with("upgrade git"), "{line}");
+    }
 }

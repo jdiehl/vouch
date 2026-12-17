@@ -346,9 +346,21 @@ fn quote_path(p: &str) -> String {
     q
 }
 
+/// The last 3 non-empty lines of the last 1 KB of `bytes`, each cut to 200
+/// characters, joined with ` / `.
 fn tail(bytes: &[u8]) -> String {
     let start = bytes.len().saturating_sub(STDERR_TAIL);
-    String::from_utf8_lossy(&bytes[start..]).trim().to_string()
+    let text = String::from_utf8_lossy(&bytes[start..]);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(3)..]
+        .iter()
+        .map(|l| crate::excerpt::one_line(l, 200))
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 enum Class {
@@ -2011,7 +2023,21 @@ mod tests {
         let long = "[check.a]\nrun = \"true\"\ninputs = [\"x.txt\"]\ncomputed = \"head -c 3000 /dev/zero | tr '\\\\0' y >&2; echo END >&2; exit 2\"\n";
         let e = r.fp_of(Source::Worktree, long, "a").unwrap_err();
         assert!(e.starts_with("computed failed (exit 2): y"), "{e}");
-        assert!(e.ends_with("END") && e.len() < 1100, "{}", e.len());
+        assert!(e.ends_with('…') && e.len() < 300, "{}", e.len());
+    }
+
+    #[test]
+    fn the_stderr_tail_is_the_last_three_lines_cut_and_joined() {
+        assert_eq!(tail(b"a\nb\n\nc\nd\n"), "b / c / d");
+        assert_eq!(tail(b"only\n"), "only");
+        assert_eq!(tail(b""), "");
+        let long = format!("{}\nend\n", "z".repeat(300));
+        let t = tail(long.as_bytes());
+        assert_eq!(t.chars().count(), 200 + 3 + 3, "{t}");
+        assert!(t.starts_with("zzz") && t.ends_with("… / end"), "{t}");
+        // Only the last 1 KB is looked at.
+        let big = format!("lost\n{}\nkept\n", "y\n".repeat(600));
+        assert_eq!(tail(big.as_bytes()), "y / y / kept");
     }
 
     #[test]

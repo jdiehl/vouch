@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -401,9 +401,7 @@ fn build(root: &Path, tree: Tree) -> Result<Export, String> {
         .env("GIT_INDEX_FILE", &new_index)
         .envs(required_filters(&list));
     with_objects(&mut co);
-    run(co, "checkout-index").map_err(|e| {
-        format!("{e}\nvouch requires every smudge filter of the repository to succeed")
-    })?;
+    run(co, "checkout-index").map_err(|e| checkout_hint(&e))?;
 
     // 4. The rest of the repository.
     let mut alt = String::new();
@@ -510,9 +508,92 @@ fn lock(gd: &Path) -> Result<File, String> {
     Ok(f)
 }
 
+/// An export is a leftover when it is this old.
+const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Remove the export directories of killed commands from the temp root:
+/// names that match, owned by this user, older than an hour, and whose lock
+/// is free or missing (a background process of a `computed` command can
+/// recreate the directory after the export was removed, without a lock
+/// file). A symlink is never followed and nothing else is removed. Returns
+/// how many were removed.
+pub fn remove_leftovers() -> usize {
+    let Ok(rd) = fs::read_dir(std::env::temp_dir()) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for e in rd.filter_map(|e| e.ok()) {
+        if !e.file_name().to_string_lossy().starts_with(NAME_PREFIX) {
+            continue;
+        }
+        let path = e.path();
+        // `symlink_metadata` does not follow: a symlink is no directory.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let mine = meta.uid() == unsafe { libc::geteuid() };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > LEFTOVER_AGE);
+        if !meta.file_type().is_dir() || !mine || !old {
+            continue;
+        }
+        // The lock is held while the export is in use; keep it while removing.
+        let lock = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path.join(".git").join(LOCK_FILE))
+        {
+            Ok(f) => {
+                // SAFETY: flock on a descriptor this process owns.
+                let r = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if r != 0 {
+                    continue;
+                }
+                Some(f)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => continue,
+        };
+        if fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+        drop(lock);
+    }
+    removed
+}
+
+/// The checkout error, with the smudge-filter hint unless git reports a missing object.
+fn checkout_hint(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    let missing = [
+        "unable to read",
+        "bad object",
+        "missing blob",
+        "not a valid object",
+    ];
+    if missing.iter().any(|m| lower.contains(m)) {
+        err.to_string()
+    } else {
+        format!("{err}\nvouch requires every smudge filter of the repository to succeed")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_smudge_hint_is_left_out_when_an_object_is_missing() {
+        let gone = "cannot build the export: git checkout-index failed: error: unable to read sha1 file of a.txt (abc)";
+        assert!(!checkout_hint(gone).contains("smudge"));
+        let filter =
+            "cannot build the export: git checkout-index failed: error: external filter 'x' failed";
+        assert!(checkout_hint(filter).contains("every smudge filter"));
+    }
 
     #[test]
     fn only_the_allowed_keys_are_copied() {

@@ -89,6 +89,8 @@ pub fn git(dir: &Path) -> Command {
     // Replace refs and a graft file must not change what a commit contains.
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
     cmd.env("GIT_GRAFT_FILE", "/dev/null");
+    // A partial clone must not fetch a missing object into the original.
+    cmd.env("GIT_NO_LAZY_FETCH", "1");
     if let Some(vars) = HOOK_ENV.get() {
         for (k, v) in vars {
             cmd.env(k, v);

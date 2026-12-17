@@ -5,9 +5,39 @@ use crate::record::{PruneState, Record};
 use crate::repo::Repo;
 use std::process::ExitCode;
 
+/// The oldest git that honors `GIT_NO_LAZY_FETCH`.
+const MIN_GIT: (u32, u32) = (2, 44);
+
+/// `(major, minor)` of the text `git --version` prints.
+fn parse_git_version(text: &str) -> Option<(u32, u32)> {
+    let v = text.trim().strip_prefix("git version ")?;
+    let mut parts = v.split(|c: char| !c.is_ascii_digit());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// A problem when the git on `PATH` is older than the minimum.
+fn old_git() -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let found = parse_git_version(&text)?;
+    (found < MIN_GIT).then(|| {
+        format!(
+            "git {}.{} is older than {}.{}: it ignores GIT_NO_LAZY_FETCH, so a partial clone fetches missing objects into the repository during `vouch status` and the gate; upgrade git",
+            found.0, found.1, MIN_GIT.0, MIN_GIT.1
+        )
+    })
+}
+
 pub fn doctor(repo: &Repo, json: bool) -> Result<ExitCode, String> {
     let root = &repo.root;
     let mut problems: Vec<String> = Vec::new();
+
+    problems.extend(old_git());
 
     // core.hooksPath and the hooks.
     match hooks::hooks_dir(root) {
@@ -88,4 +118,23 @@ pub fn doctor(repo: &Repo, json: bool) -> Result<ExitCode, String> {
         println!("vouch: {message}");
     }
     Ok(ExitCode::from(u8::from(!ok)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_git_version;
+
+    #[test]
+    fn the_git_version_text_parses() {
+        assert_eq!(parse_git_version("git version 2.39.5\n"), Some((2, 39)));
+        assert_eq!(
+            parse_git_version("git version 2.44.0 (Apple Git-150)"),
+            Some((2, 44))
+        );
+        assert_eq!(
+            parse_git_version("git version 2.54.0.windows.1"),
+            Some((2, 54))
+        );
+        assert_eq!(parse_git_version("something else"), None);
+    }
 }

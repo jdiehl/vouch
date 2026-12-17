@@ -109,6 +109,12 @@ pub fn prune(repo: &Repo, json: bool) -> Result<ExitCode, String> {
             lines.stale_removed
         ));
     }
+    let exports = crate::export::remove_leftovers();
+    if exports > 0 {
+        message.push_str(&format!(
+            "; removed {exports} leftover export(s) of killed commands"
+        ));
+    }
     if json {
         hooks::print_json(
             "prune",
@@ -123,6 +129,7 @@ pub fn prune(repo: &Repo, json: bool) -> Result<ExitCode, String> {
                     "worktree_log_dirs_removed": gone,
                     "run_dirs_removed": old,
                     "stale_temp_files_removed": lines.stale_removed,
+                    "exports_removed": exports,
                 }),
             )),
         );

@@ -238,7 +238,11 @@ pub fn judge_index(
                 continue;
             }
             interrupted()?;
-            if idx.check(&si, c) != wt.check(&sw, c) {
+            let (staged, work) = (idx.check(&si, c), wt.check(&sw, c));
+            // A failing `computed` command of the index is its own reason
+            // (the entry is missing with it), not a difference.
+            let computed_failed = staged.as_ref().is_err_and(|e| is_computed_error(e));
+            if staged != work && !computed_failed {
                 differing.push(format!("{n}{name_suffix}"));
             }
         }
@@ -297,9 +301,9 @@ fn judge_source(
         }
         // A failing `computed` command makes the entry missing; any other
         // fingerprint error is an error of the command.
-        let fp = match &item.fp {
-            Ok(fp) => Some(fp.clone()),
-            Err(e) if is_computed_error(e) => None,
+        let (fp, computed_reason) = match &item.fp {
+            Ok(fp) => (Some(fp.clone()), None),
+            Err(e) if is_computed_error(e) => (None, Some(e.clone())),
             Err(e) => return Err(format!("check {}: {e}", item.key)),
         };
         entries += 1;
@@ -310,7 +314,8 @@ fn judge_source(
                 key: item.key.clone(),
                 side: item.side,
                 fp,
-                reason: standing.is_failed().then(|| FAILED_TEXT.to_string()),
+                reason: computed_reason
+                    .or_else(|| standing.is_failed().then(|| FAILED_TEXT.to_string())),
             });
         }
     }

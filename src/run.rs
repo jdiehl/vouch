@@ -260,7 +260,9 @@ pub(crate) enum ConfigFault {
     /// git could not run.
     Git(String),
     NotACommit,
-    Unreadable,
+    /// git could not read the file; the first line of its stderr (names the
+    /// object a partial clone lacks).
+    Unreadable(String),
     NotUtf8,
     Parse(String),
 }
@@ -270,7 +272,10 @@ impl ConfigFault {
         match self {
             ConfigFault::Git(m) => m.clone(),
             ConfigFault::NotACommit => format!("{label} does not resolve to a commit"),
-            ConfigFault::Unreadable => format!("cannot read vouch.toml on {label}"),
+            ConfigFault::Unreadable(why) if why.is_empty() => {
+                format!("cannot read vouch.toml on {label}")
+            }
+            ConfigFault::Unreadable(why) => format!("cannot read vouch.toml on {label}: {why}"),
             ConfigFault::NotUtf8 => format!("vouch.toml on {label}: not valid UTF-8"),
             ConfigFault::Parse(m) => format!("vouch.toml on {label}: {m}"),
         }
@@ -289,16 +294,27 @@ pub(crate) fn read_config_at(root: &Path, full: &str) -> Result<Option<Config>, 
     if !o.status.success() {
         return Err(ConfigFault::NotACommit);
     }
-    let o = run_git(&["ls-tree", "-z", "--name-only", full, "--", "vouch.toml"])?;
+    let o = run_git(&["ls-tree", "-z", full, "--", "vouch.toml"])?;
+    let unreadable = |o: &std::process::Output, object: &str| {
+        let why = crate::excerpt::first_line(&o.stderr, 200);
+        ConfigFault::Unreadable(if object.is_empty() {
+            why
+        } else {
+            format!("{why} (object {object})")
+        })
+    };
     if !o.status.success() {
-        return Err(ConfigFault::Unreadable);
+        return Err(unreadable(&o, ""));
     }
     if o.stdout.is_empty() {
         return Ok(None);
     }
+    // `<mode> <type> <object>\t<path>`: the object a partial clone may lack.
+    let listed = String::from_utf8_lossy(&o.stdout).into_owned();
+    let object = listed.split_whitespace().nth(2).unwrap_or("");
     let out = run_git(&["show", &format!("{full}:vouch.toml")])?;
     if !out.status.success() {
-        return Err(ConfigFault::Unreadable);
+        return Err(unreadable(&out, object));
     }
     let text = String::from_utf8(out.stdout).map_err(|_| ConfigFault::NotUtf8)?;
     Config::parse(&text).map(Some).map_err(ConfigFault::Parse)
