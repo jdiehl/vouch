@@ -27,7 +27,7 @@ You do the task in your brief and return evidence. No user is available.
 - Dependencies come from crates.io into the shared `~/.cargo` registry on the first `cargo build --manifest-path <worktree>/Cargo.toml`; the build output goes to `<worktree>/target/` (ignored by git).
 
 ## What the code does not show
-- vouch is one Rust binary: a check runner and merge gate for agent-driven repositories. Intent, scenarios and decisions: `docs/brief.md`; the build plan and the command interface: `docs/plan/bootstrap.md`; specs (once written): `docs/specs/`.
+- vouch is one Rust binary: a check runner and merge gate for agent-driven repositories. Intent, scenarios and decisions: `docs/brief.md`; the plan files in `docs/plan/` (`bootstrap.md` holds the decisions and the command interface); specs (once written): `docs/specs/`.
 - Integration tests build throwaway git repositories under the system temp dir (the `tempfile` crate) with stub checks (`sh -c 'exit 0'`, sleeps, files written) and drive the binary (`assert_cmd`). Tests run `git` and must not depend on the user's git config: set author, committer and `init.defaultBranch` per test repository.
 - `example/` (ignored by git, its own repository) holds knowledge-fabric's bash checks on a small Go/TS app: the reference for behaviour. Never change it; clone it to `/tmp/claude/vouch/<task>/` when a brief needs it.
 - Before using a crate's API, look it up with Context7 (`resolve-library-id`, then `query-docs`).

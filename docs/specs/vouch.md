@@ -428,7 +428,7 @@ The commands are those of the table "Command interface" in `docs/plan/bootstrap.
   4. `refs/heads/<name>` alone, or with only `refs/tags/<name>` beside it, is that branch. One candidate of another kind is that one. Every other combination is exit 2 `ambiguous ref <name>`.
   5. No candidate: git's normal resolution.
   - For a revision expression the order applies to the name before the first `~`, `^`, `@{` or `:`. The name is replaced by the full ref name it resolved to (not by the commit id, which has no reflog). An empty name (`@{1}`) is left to git. For `@{upstream}`, `@{u}` and `@{push}` the branch's short name is used. A result that is not a commit is exit 2.
-- Options of M4: `run --staged` (section 5), `run --against <ref>`, `plan --against <ref>` and `status <ref> --against <ref>` (section 2), `status --since <base>` (section 9, "Audit"; `<ref>` defaults to `HEAD`). On any other command, or `--staged`/`--since` with the options excluded in their section: exit 2 with usage.
+- Options of M2: `run --staged` (section 5), `run --against <ref>`, `plan --against <ref>` and `status <ref> --against <ref>` (section 2), `status --since <base>` (section 9, "Audit"; `<ref>` defaults to `HEAD`). On any other command, or `--staged`/`--since` with the options excluded in their section: exit 2 with usage.
 - An option not valid for a command: exit 2 with usage.
 
 ## 9. Gate
@@ -521,18 +521,18 @@ Documented deny rule: the sandbox must allow no write to the directories `<git-c
 
 Each is a test in a throwaway git repository with stub checks.
 
-- AC-1 (M1): a branch changes `internal/a.go` and `web/b.ts`; `run` runs the Go and web checks. After another change to `web/b.ts`, `run` runs only the checks whose inputs match it; the Go-only checks are `cached`.
-- AC-2 (M2): `run` on a dirty tree passes; after committing everything, `run` runs nothing, and the protected branch fast-forwards to the commit with no check running.
-- AC-3 (M2): `run` on a dirty tree, then commit only part of it (`git add -p`); the gate refuses until the checks whose fingerprints changed have passed.
-- AC-4 (M1): a file a running check reads is changed during the run; the result is `discarded` and not recorded.
-- AC-5 (M1): after a revert to earlier content, its checks are `cached`.
-- AC-6 (M2): two worktrees run at once; all record and event lines parse and all results are present.
-- AC-7 (M1): with `jobs = 8`, `not_with` and `after` are respected (observed by start/end timestamps); an `after` cycle fails the config load with exit 2.
-- AC-8 (M1): a failing check prints at most 60 excerpt lines of at most 200 characters, the whole stdout stays under 12 KB, and its log path is shown (RF-OUT-1).
-- AC-9 (M2): a non-fast-forward `git merge`, a `--no-verify` commit or update, `git branch -D <branch>`, and `git update-ref` to an unpassed commit are refused (RF-GATE-1, RF-GATE-2).
-- AC-10 (M2): (a) the deny rule of section 9 is documented; (b) a test: vouch refuses a record directory or file that is a symlink, group- or world-writable, or not owned by the user (exit 2, the gate refuses) (RF-REC-2).
+- AC-1 (M1 part 1): a branch changes `internal/a.go` and `web/b.ts`; `run` runs the Go and web checks. After another change to `web/b.ts`, `run` runs only the checks whose inputs match it; the Go-only checks are `cached`.
+- AC-2 (M1 part 2): `run` on a dirty tree passes; after committing everything, `run` runs nothing, and the protected branch fast-forwards to the commit with no check running.
+- AC-3 (M1 part 2): `run` on a dirty tree, then commit only part of it (`git add -p`); the gate refuses until the checks whose fingerprints changed have passed.
+- AC-4 (M1 part 1): a file a running check reads is changed during the run; the result is `discarded` and not recorded.
+- AC-5 (M1 part 1): after a revert to earlier content, its checks are `cached`.
+- AC-6 (M1 part 2): two worktrees run at once; all record and event lines parse and all results are present.
+- AC-7 (M1 part 1): with `jobs = 8`, `not_with` and `after` are respected (observed by start/end timestamps); an `after` cycle fails the config load with exit 2.
+- AC-8 (M1 part 1): a failing check prints at most 60 excerpt lines of at most 200 characters, the whole stdout stays under 12 KB, and its log path is shown (RF-OUT-1).
+- AC-9 (M1 part 2): a non-fast-forward `git merge`, a `--no-verify` commit or update, `git branch -D <branch>`, and `git update-ref` to an unpassed commit are refused (RF-GATE-1, RF-GATE-2).
+- AC-10 (M1 part 2): (a) the deny rule of section 9 is documented; (b) a test: vouch refuses a record directory or file that is a symlink, group- or world-writable, or not owned by the user (exit 2, the gate refuses) (RF-REC-2).
 
-M4 (each in a throwaway repository with stub checks):
+M2 (each in a throwaway repository with stub checks):
 
 - AC-11 (RF-REC-3): a check passes, then fails on the same inputs: `status` says `missing ...: failed after its last pass`, `plan` gives the reason kind `failed`, the gate refuses.
   - Pass, fail, pass: pass again. The same for a covered check whose covering check fails after its pass, restored when the covering check passes again.

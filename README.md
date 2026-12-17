@@ -106,7 +106,7 @@ Adoption happens in the knowledge-fabric repository, not in this one; `fixtures/
 
 Agents then cannot write the common git config (no `git push -u`, `git branch -u`); a human or the orchestrator does that.
 
-## Coming with M4
+## Coming with 0.2.0
 
 Specified in `docs/specs/vouch.md`; not built yet.
 
@@ -124,7 +124,7 @@ Specified in `docs/specs/vouch.md`; not built yet.
 - A `reference-transaction` hook of any kind slows `git fetch` of many refs (measured when the gate was written: about 40 s instead of 2.4 s for 2,000 refs; commit 9772576).
 - `events.jsonl` is never pruned; `vouch prune` only touches run logs and record lines.
 - A run killed with SIGKILL leaves its run folder "in progress".
-- `git branch -C <other> <protected>` moves the protected branch without a hook call (git 2.54.0); the gate cannot refuse it and the audit (M4) finds it afterwards.
+- `git branch -C <other> <protected>` moves the protected branch without a hook call (git 2.54.0); the gate cannot refuse it and the audit (0.2.0) finds it afterwards.
 - `git branch -M other <protected>` is refused and the protected branch stays, but `other` is gone.
 - A forged loose object file is not detected; a forged `info/grafts` or `commit-graph` file is ignored by vouch, and a forged `shallow` file hides no commit behind a pass.
 - A protected ref that is a dangling symbolic ref is an error, not a repair.
