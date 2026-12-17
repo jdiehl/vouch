@@ -84,6 +84,17 @@ Adoption happens in the knowledge-fabric repository, not in this one; `fixtures/
 
 Agents then cannot write the common git config (no `git push -u`, `git branch -u`); a human or the orchestrator does that.
 
+## Coming with M4
+
+Specified in `docs/specs/vouch.md`; not built yet.
+
+- The latest result decides: a check that fails after a pass on the same inputs is no longer passed (decision 0004).
+- `vouch status main --since origin/main` audits the commits that landed: ancestor, no merge commit, every commit passed. It finds what the hooks cannot see, such as `git branch -C <other> main`. Run it after every landing and before a push. A repository that adopts vouch uses the adoption commit as the first base, because older commits have no passes. An unpassed commit gets a recovery message: check it out detached in a worktree, run `vouch run --against <commit>^`, repeat the audit.
+- `vouch status <commit> --against <commit>^` lists every check a landed commit lacks, as the audit judges it. The audit prints the commit its base resolved to: compare it with the one you expect, because a local ref can be moved. If a landing changes a check, land one commit at a time: the audit judges each commit by its parent's config, the gate by the old tip's, so a correct landing of several can be red.
+- `status` and `run` print `vouch: warning: gate off: <reason>` when the hooks are missing or replaced. After upgrading vouch, run `vouch hooks install` again: `hooks status` reports a hook written by an older version (the gate stays on).
+- `vouch run --staged` runs the checks on a snapshot of the index, so docs can be committed directly on `main` while other files are changed or untracked. The snapshot holds no ignored files (`node_modules`, build output): checks that need them fail or start cold. `git commit -a` and `git commit <path>` need the files staged first. A check whose `[env]` declares a `GIT_` name cannot run with `--staged`.
+- `computed` commands run in a small git repository of their own in `status` and the gate, so `git ls-files` works there as in `run`. A command that prints different paths there than in the work tree gives a missing pass, or, if a pass for exactly that smaller set exists, a wrong pass: it is the same kind of error as an incomplete `inputs` list, so do not depend on HEAD, refs or ignored files.
+
 ## Known limits
 
 - A check command of an editable `vouch.toml` runs outside the sandbox and can write the record; vouch does not defend against a malicious config.
@@ -92,6 +103,9 @@ Agents then cannot write the common git config (no `git push -u`, `git branch -u
 - A `reference-transaction` hook of any kind slows `git fetch` of many refs (measured when the gate was written: about 40 s instead of 2.4 s for 2,000 refs; commit 9772576).
 - `events.jsonl` is never pruned; `vouch prune` only touches run logs and record lines.
 - A run killed with SIGKILL leaves its run folder "in progress".
+- `git branch -C <other> <protected>` moves the protected branch without a hook call (git 2.54.0); the gate cannot refuse it and the audit (M4) finds it afterwards.
+- `git branch -M other <protected>` is refused and the protected branch stays, but `other` is gone.
+- A forged loose object file is not detected; a forged `info/grafts` or `commit-graph` file is ignored by vouch, and a forged `shallow` file hides no commit behind a pass.
 - A protected ref that is a dangling symbolic ref is an error, not a repair.
 - In a push into a bare repository, `computed` commands run on the server in an export of the pushed commit.
 - After a refused commit or `update-ref`, a `pull --autostash`, or a `pull --rebase` that refuses mid-rebase, the gate prints no undo advice.

@@ -85,6 +85,22 @@ The spec's only timing requirement is RN-FAST-1 (fingerprints of about 1,400 fil
 
 Adoption in knowledge-fabric itself stays out of this repo, as the brief says.
 
+### M4 — what the first trial needs
+
+Spec: `docs/specs/vouch.md` (RF-AUD-*, RF-REC-3, RF-EXP-*, RF-STG-1, RF-CLI-2, RF-CLI-3, RF-GATE-3, AC-11 to AC-30), `docs/decisions/0004`. The spec and a review precede the code. An increment's ACs need no later increment.
+
+| ID | Increment | ACs | After |
+|---|---|---|---|
+| I-19 | Fixes in code on `main` today: `GIT_GRAFT_FILE=/dev/null`, `-c core.commitGraph=false` and `-c advice.graftFileDeprecated=false` in every git call, the order of RF-CLI-3, `git branch -M` test — not done | AC-21 (gate part), AC-22 (`status <ref>`), AC-29 | M3 |
+| I-20 | Latest result decides: record reading, `plan` reason `failed`, covering that ends, `prune` rule — not done | AC-11 | I-19 |
+| I-21 | Audit (a): `status <ref> --since <base>`: range judging, violations incl. `error`/`merge`/root, changed-config list, text caps and the byte budget, `--json`. Until I-24 `gate` and `gate_reason` are `null` in `status` (not determined) and absent in `run`; until I-23 `pass_may_be_pruned` is `null`, `audited_written` is 0, `audit_note` is `null` and there is no causes sentence — not done | AC-12, AC-13 (without audited commits), AC-21 (audit part), AC-22 (`--since`), AC-23 (red landing), AC-25 | I-20 |
+| I-22 | Audit (b): `--against <ref>` for `run`, `plan` and `status`; recovery — not done | AC-24, AC-23 (recovery), AC-22 (`--against`) | I-21 |
+| I-23 | Audit (c): audited lines, `prune.json` (write order, corrupt file), the causes message (it names `--against`), `pass_may_be_pruned` — not done | AC-14, AC-15, AC-13 (audited commits), AC-23 (causes message) | I-22 |
+| I-24 | Audit (d): gate-off warning, `gate`/`gate_reason` (the closed set), hook version marker and its comparison, crate version raised — not done | AC-16 | I-23 |
+| I-25 | Export (a): building the export as a small git repository (steps of section 2), `computed` in it for `status <ref>` and `pre-commit`, config allow list, shapes — not done | AC-17 (passes), AC-18, AC-26 (`status`, `pre-commit`), AC-27 (the test sets the quarantine variables of the push itself), AC-28 (shapes) | I-24 |
+| I-26 | Export (b): `computed failed` reasons, partial-clone error, leftover export removal in `prune` — not done | AC-17 (`computed failed`), AC-28 (partial clone, leftovers) | I-25 |
+| I-27 | `vouch run --staged` and the new `pre-commit`, `[env]` names with `GIT_` — not done | AC-19, AC-20, AC-26 (`run --staged`), AC-30 | I-26 |
+
 Every branch that changes the scheduler, fingerprinting, record or hooks gets the Opus review before merge (the skill's rule for check scripts applies here to the whole product).
 
 ## Decisions (user, 2026-12-08)
@@ -113,11 +129,14 @@ Default: `vouch` with no command is `vouch run`, the smart run: only checks whos
 | `vouch run --only <check>[,<check>...]` | Run exactly these checks (cache ignored for them, result still recorded). |
 | `vouch run --all` | Every check including `manual` ones, cache ignored. |
 | `vouch run --files <path>...` | Smart run limited to the checks whose inputs match these paths. |
+| `vouch run --staged` | M4. Run the selected checks on a snapshot of the index in an export; record under the index fingerprint; the work tree and index stay untouched. |
+| `vouch run --against <ref>` / `plan --against <ref>` / `status <ref> --against <ref>` | M4. Take the protected config from `<ref>` instead of the protected branch's tip (recovery of an audit: `vouch run --against <commit>^`). Never affects the gate. |
 | `vouch plan` | What a smart run would run now and why (`go-test ← internal/x.go changed`), and what it skips as passed. Runs nothing. |
 | `vouch plan --branch [--base <ref>]` | Which checks the branch's changes select since `merge-base <base> HEAD` (default base: the protected branch), work tree and untracked files included; the checks the changes touch (own inputs, global inputs, changed config, computed or no inputs), with the cache applied as in a smart run: "what does this branch need?" |
 | `vouch which <path>...` | Which checks a file selects (its run checks and its `vouch file` checks), with the matching glob. Works for files that do not exist yet. |
 | `vouch file <path>...` | Per-file fast checks (`on_file = "rustfmt {file}"`) for the after-edit hook; never cached; bounded output. |
 | `vouch status [<ref>]` | Whether a commit passed (every required check has a pass for its fingerprint in that commit); exit 0/1; lists what is missing. |
+| `vouch status <ref> --since <base>` | M4. The audit: every commit of `<base>..<ref>` has its passes, no merge commit, `<base>` an ancestor; lists weakened config; appends audited lines. |
 | `vouch list` | The checks: name, manual, `after`/`not_with`, timeout, last result for the current fingerprint. |
 | `vouch explain <check>` | The check's fingerprint inputs: matched files, env values, version outputs, computed inputs; why it is or is not cached. |
 | `vouch log [<check>] [--run <id>]` | Re-print the bounded excerpt of the last (or named) run, plus the full-log path; reads logs agents cannot reach in the sandbox. |
