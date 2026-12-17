@@ -55,17 +55,36 @@ pub fn set_hook_env(vars: Vec<(&'static str, OsString)>) {
     let _ = HOOK_ENV.set(vars);
 }
 
-/// A git command in `dir`, immune to the caller's git environment.
+/// Every variable among `present` that begins with `GIT_`.
+fn all_git_env(present: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    present
+        .filter(|n| n.as_encoded_bytes().starts_with(b"GIT_"))
+        .collect()
+}
+
+/// A git command in `dir`, immune to the caller's git environment and to
+/// forged files that hide a commit's parents (grafts, a commit-graph).
+/// Every git call of vouch starts here.
 pub fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     clear_git_env(&mut cmd);
-    // Replace refs must not change what a commit contains.
+    for var in all_git_env(std::env::vars_os().map(|(k, _)| k)) {
+        cmd.env_remove(var);
+    }
+    // Replace refs and a graft file must not change what a commit contains.
     cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.env("GIT_GRAFT_FILE", "/dev/null");
     if let Some(vars) = HOOK_ENV.get() {
         for (k, v) in vars {
             cmd.env(k, v);
         }
     }
+    cmd.args([
+        "-c",
+        "core.commitGraph=false",
+        "-c",
+        "advice.graftFileDeprecated=false",
+    ]);
     cmd.arg("-C").arg(dir);
     cmd
 }
@@ -292,5 +311,32 @@ mod tests {
             .filter(|(k, v)| *k == "GIT_NO_REPLACE_OBJECTS" && *v == Some("1".as_ref()))
             .collect();
         assert_eq!(set.len(), 1);
+        let graft: Vec<_> = cmd
+            .get_envs()
+            .filter(|(k, v)| *k == "GIT_GRAFT_FILE" && *v == Some("/dev/null".as_ref()))
+            .collect();
+        assert_eq!(graft.len(), 1);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "core.commitGraph=false"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-c", "advice.graftFileDeprecated=false"]));
+    }
+
+    #[test]
+    fn every_git_variable_is_cleared_but_not_others() {
+        let present = ["PATH", "GIT_SHALLOW_FILE", "GIT_AUTHOR_NAME", "GITX"]
+            .into_iter()
+            .map(OsString::from);
+        let all = all_git_env(present);
+        assert_eq!(
+            all,
+            vec![
+                OsString::from("GIT_SHALLOW_FILE"),
+                OsString::from("GIT_AUTHOR_NAME")
+            ]
+        );
     }
 }

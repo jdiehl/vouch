@@ -423,7 +423,7 @@ The commands are those of the table "Command interface" in `docs/plan/bootstrap.
   3. For any other name vouch itself collects what exists among `refs/heads/<name>`, `refs/tags/<name>`, `refs/remotes/<name>`, `refs/remotes/<name>/HEAD`, `refs/<name>`, `<git-dir>/<name>` (such as `ORIG_HEAD`) and a commit with that abbreviated id. It does not rely on git's warning, which `core.warnAmbiguousRefs` can switch off.
   4. `refs/heads/<name>` alone, or with only `refs/tags/<name>` beside it, is that branch. One candidate of another kind is that one. Every other combination is exit 2 `ambiguous ref <name>`.
   5. No candidate: git's normal resolution.
-  - For a revision expression the order applies to the name before the first `~`, `^`, `@{` or `:`. The name is replaced by the full ref name it resolved to (not by the commit id, which has no reflog). An empty name (`@{1}`) is left to git. A result that is not a commit is exit 2.
+  - For a revision expression the order applies to the name before the first `~`, `^`, `@{` or `:`. The name is replaced by the full ref name it resolved to (not by the commit id, which has no reflog). An empty name (`@{1}`) is left to git. For `@{upstream}`, `@{u}` and `@{push}` the branch's short name is used. A result that is not a commit is exit 2.
 - Options of M4: `run --staged` (section 5), `run --against <ref>`, `plan --against <ref>` and `status <ref> --against <ref>` (section 2), `status --since <base>` (section 9, "Audit"; `<ref>` defaults to `HEAD`). On any other command, or `--staged`/`--since` with the options excluded in their section: exit 2 with usage.
 - An option not valid for a command: exit 2 with usage.
 

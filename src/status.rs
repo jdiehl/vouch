@@ -45,19 +45,7 @@ fn git_out(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
         .map_err(|e| format!("cannot run git: {e}"))
 }
 
-fn resolve_commit(root: &Path, rev: &str) -> Result<String, String> {
-    if rev.starts_with('-') || rev.is_empty() {
-        return Err(format!("invalid ref: {rev}"));
-    }
-    let o = git_out(
-        root,
-        &["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")],
-    )?;
-    if !o.status.success() {
-        return Err(format!("unknown ref: {rev}"));
-    }
-    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
-}
+use crate::refname::resolve_commit;
 
 /// A plain export of `commit` in a temporary directory, for `computed`
 /// commands: a temporary index, then checkout-index.
