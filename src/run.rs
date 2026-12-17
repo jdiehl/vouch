@@ -7,7 +7,7 @@ use crate::excerpt::Matchers;
 use crate::fingerprint::{Fingerprinter, Parts, Shared, Source};
 use crate::hint;
 use crate::process::{self, Status};
-use crate::record::{self, Entry as RecordEntry, Loaded, Record};
+use crate::record::{self, Entry as RecordEntry, Loaded, Record, Standing};
 use crate::repo::{git, Repo};
 use crate::scheduler::{self, Outcome, Resolved};
 use sha2::{Digest, Sha256};
@@ -368,22 +368,46 @@ pub(crate) fn coverers_of(n: usize, covers: &[Vec<usize>]) -> Vec<Vec<usize>> {
     coverers
 }
 
-/// Whether entry `x` has a pass for its fingerprint, directly or through a
-/// covering entry of its own side that has a direct pass.
+/// What the record decides for entry `x` and its fingerprint: the one rule of
+/// `run`, `plan`, `status` and the gate. A `covered` line holds when a covering
+/// entry of the same side has that fingerprint and a direct pass.
+pub(crate) fn entry_standing<'a>(
+    items: &[Item],
+    coverers: &[Vec<usize>],
+    loaded: &'a Loaded,
+    x: usize,
+) -> Standing<'a> {
+    let item = &items[x];
+    let Ok(fp) = &item.fp else {
+        return Standing::NoPass;
+    };
+    loaded.standing(&item.name, fp, &|by| {
+        covering_holds(items, coverers, loaded, x, by)
+    })
+}
+
+/// Whether a `covered` line of entry `x` with `by` holds: a covering entry of
+/// its side has the fingerprint `by` and a pass of its own.
+pub(crate) fn covering_holds(
+    items: &[Item],
+    coverers: &[Vec<usize>],
+    loaded: &Loaded,
+    x: usize,
+    by: &str,
+) -> bool {
+    coverers[x].iter().any(|&y| {
+        items[y].fp.as_ref().is_ok_and(|f| f == by) && loaded.has_direct_pass(&items[y].name, by)
+    })
+}
+
+/// Whether entry `x` has a pass for its fingerprint.
 pub(crate) fn entry_has_pass(
     items: &[Item],
     coverers: &[Vec<usize>],
     loaded: &Loaded,
     x: usize,
 ) -> bool {
-    let item = &items[x];
-    let Ok(fp) = &item.fp else { return false };
-    loaded.has_pass(&item.name, fp, &|by| {
-        coverers[x].iter().any(|&y| {
-            items[y].fp.as_ref().is_ok_and(|f| f == by)
-                && loaded.has_direct_pass(&items[y].name, by)
-        })
-    })
+    entry_standing(items, coverers, loaded, x).is_pass()
 }
 
 struct Selection {
@@ -639,6 +663,10 @@ struct Ctx<'a> {
     parts: Vec<Option<Parts>>,
     results: Mutex<Vec<Option<Done>>>,
     errors: &'a Mutex<Vec<String>>,
+    /// Name and fingerprint of the checks whose own command ended `fail` or
+    /// `timeout` in this run. Guards the record writes of `fail`, `timeout`
+    /// and `covered`.
+    failed: Mutex<HashSet<(String, String)>>,
 }
 
 /// Write one event; a failure is collected like a failed record write.
@@ -853,10 +881,16 @@ fn run_item(ctx: &Ctx, idx: usize, stop: &AtomicBool) -> Done {
         outcome = Outcome::Discarded;
         note = Some("inputs changed during the run".to_string());
     }
-    if matches!(
-        outcome,
-        Outcome::Pass | Outcome::Flaky | Outcome::Findings | Outcome::Fail | Outcome::Timeout
-    ) {
+    if matches!(outcome, Outcome::Fail | Outcome::Timeout) {
+        // The line and the mark go under one lock: a `covered` line of the
+        // same name and fingerprint is either already in the file before this
+        // line, or never written in this run.
+        let mut failed = lock(&ctx.failed);
+        ctx.append(&item.name, &fp, outcome.as_str(), attempt, secs, None);
+        failed.insert((item.name.clone(), fp.clone()));
+        drop(failed);
+        ctx.write_hint(idx, &fp);
+    } else if matches!(outcome, Outcome::Pass | Outcome::Flaky | Outcome::Findings) {
         ctx.append(&item.name, &fp, outcome.as_str(), attempt, secs, None);
         ctx.write_hint(idx, &fp);
     }
@@ -866,9 +900,21 @@ fn run_item(ctx: &Ctx, idx: usize, stop: &AtomicBool) -> Done {
             let d = match &covered.fp {
                 Ok(cfp) => {
                     if ctx.rehash(covered, ended).ok().as_ref() == Some(cfp) {
-                        ctx.append(&covered.name, cfp, "covered", 1, 0.0, Some(&fp));
-                        ctx.write_hint(x, cfp);
-                        Done::new(Outcome::Covered, Some(format!("by {}", item.key)))
+                        // Decided and written under the lock that guards a
+                        // failure's line, so no order of finishing leaves a
+                        // `covered` line after a `fail` of the same inputs.
+                        let failed = lock(&ctx.failed);
+                        if failed.contains(&(covered.name.clone(), cfp.clone())) {
+                            Done::new(
+                                Outcome::NotRun,
+                                Some(format!("{} failed on the same inputs", covered.name)),
+                            )
+                        } else {
+                            ctx.append(&covered.name, cfp, "covered", 1, 0.0, Some(&fp));
+                            drop(failed);
+                            ctx.write_hint(x, cfp);
+                            Done::new(Outcome::Covered, Some(format!("by {}", item.key)))
+                        }
                     } else {
                         Done::new(
                             Outcome::Discarded,
@@ -1049,6 +1095,8 @@ struct Prepared {
     protected_shared: Option<Shared>,
     items: Vec<Item>,
     map: HashMap<(Side, String), usize>,
+    /// Per entry, the entries of its side that cover it.
+    coverers: Vec<Vec<usize>>,
     record: Record,
     loaded: Loaded,
     sel: Selection,
@@ -1133,7 +1181,9 @@ fn prepare(
         None => None,
     };
     let sel = select(&items, &covers, args, &loaded, touch)?;
+    let coverers = coverers_of(items.len(), &covers);
     Ok(Prepared {
+        coverers,
         local,
         protected,
         fpr,
@@ -1158,6 +1208,7 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
         protected_shared,
         items,
         map,
+        coverers: _,
         record,
         loaded: _,
         sel,
@@ -1337,6 +1388,7 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             parts,
             results: Mutex::new((0..items.len()).map(|_| None).collect()),
             errors: &event_errors,
+            failed: Mutex::new(HashSet::new()),
         };
         let jobs = opts
             .jobs

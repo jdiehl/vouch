@@ -15,9 +15,6 @@ pub const MAX_LINE: usize = 4096;
 const RECORD_FILE: &str = "record.jsonl";
 const LOCK_FILE: &str = "lock";
 
-/// Outcomes that count as a pass for a fingerprint.
-const PASSING: [&str; 4] = ["pass", "flaky", "findings", "covered"];
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub v: u64,
@@ -53,10 +50,6 @@ impl Entry {
             by: None,
         }
     }
-
-    pub fn is_pass(&self) -> bool {
-        PASSING.contains(&self.outcome.as_str())
-    }
 }
 
 /// Lines a reader skipped; `doctor` reports them.
@@ -81,27 +74,76 @@ pub struct Loaded {
     pub ignored: Ignored,
 }
 
-impl Loaded {
-    /// A pass for `(check, fp)` that is not a `covered` line.
-    pub fn has_direct_pass(&self, check: &str, fp: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.check == check && e.fp == fp && e.is_pass() && e.outcome != "covered")
+/// What the lines of one check and fingerprint decide.
+#[derive(Debug, Clone, Copy)]
+pub enum Standing<'a> {
+    /// The last effective line is a pass; this is that line.
+    Pass(&'a Entry),
+    /// The last effective line is `fail` or `timeout` and an effective pass
+    /// line came before it: the pass has ended.
+    Failed,
+    /// No effective line, or only failures.
+    NoPass,
+}
+
+impl Standing<'_> {
+    pub fn is_pass(&self) -> bool {
+        matches!(self, Standing::Pass(_))
     }
 
-    /// A pass for `(check, fp)`. A `covered` line counts only if
-    /// `covering_ok(by)` is true; the caller knows whether its config has a
-    /// check that covers `check`, whether that covering entry's current
-    /// fingerprint equals `by`, and whether the covering entry has a pass.
-    /// The callback must test that last point with `has_direct_pass`, not
-    /// `has_pass`: coverage does not chain, so a cycle cannot produce a pass.
+    pub fn is_failed(&self) -> bool {
+        matches!(self, Standing::Failed)
+    }
+}
+
+impl Loaded {
+    /// The decision of the lines of `(check, fp)`, read in file order, not by
+    /// `ts`: the last line that is not skipped decides. `pass`, `flaky`,
+    /// `findings` and a `covered` line that holds are a pass; `fail` and
+    /// `timeout` end it. A `covered` line holds only if `covering_ok(by)` is
+    /// true; the caller knows whether its config has a check that covers
+    /// `check`, whether that covering entry's current fingerprint equals `by`
+    /// and whether it has a pass of its own. A line that does not hold is
+    /// skipped as if absent. The callback must test the last point with
+    /// `has_direct_pass`, not `has_pass`: coverage does not chain, so a cycle
+    /// cannot produce a pass.
+    pub fn standing(
+        &self,
+        check: &str,
+        fp: &str,
+        covering_ok: &dyn Fn(&str) -> bool,
+    ) -> Standing<'_> {
+        // From the end: the usual answer is at the last matching line.
+        let mut failed_last = false;
+        for e in self.entries.iter().rev() {
+            if e.check != check || e.fp != fp {
+                continue;
+            }
+            let pass = match e.outcome.as_str() {
+                "pass" | "flaky" | "findings" => true,
+                "covered" if e.by.as_deref().is_some_and(covering_ok) => true,
+                "fail" | "timeout" => false,
+                _ => continue,
+            };
+            match (failed_last, pass) {
+                (false, true) => return Standing::Pass(e),
+                (false, false) => failed_last = true,
+                (true, true) => return Standing::Failed,
+                (true, false) => {}
+            }
+        }
+        Standing::NoPass
+    }
+
+    /// A pass of its own for `(check, fp)`: the decision of the lines that are
+    /// not `covered`.
+    pub fn has_direct_pass(&self, check: &str, fp: &str) -> bool {
+        self.standing(check, fp, &|_| false).is_pass()
+    }
+
+    /// Whether the lines of `(check, fp)` decide for a pass; see `standing`.
     pub fn has_pass(&self, check: &str, fp: &str, covering_ok: &dyn Fn(&str) -> bool) -> bool {
-        self.entries.iter().any(|e| {
-            e.check == check
-                && e.fp == fp
-                && e.is_pass()
-                && (e.outcome != "covered" || e.by.as_deref().is_some_and(covering_ok))
-        })
+        self.standing(check, fp, covering_ok).is_pass()
     }
 
     /// The last line (file order) for `check`, whatever its fingerprint or outcome.
@@ -367,11 +409,13 @@ impl Record {
         Ok(Some(bytes))
     }
 
-    /// Rewrite `record.jsonl` without the lines whose `ts` is before
-    /// `cutoff_ms` (epoch milliseconds), under the exclusive lock the appends
-    /// take: temp file in the same directory (mode 0600), fsync, rename. A
-    /// line that cannot be read (no parse, unknown `v`, no usable `ts`, an
-    /// unterminated last line) is kept as it is.
+    /// Rewrite `record.jsonl` without the lines of the check and fingerprint
+    /// groups whose every line has a `ts` before `cutoff_ms` (epoch
+    /// milliseconds), under the exclusive lock the appends take: temp file in
+    /// the same directory (mode 0600), fsync, rename. Lines are read as the
+    /// readers read them. A line the readers ignore (no parse, unknown `v`,
+    /// an unterminated last line) is kept as it is, and so is a group with a
+    /// line whose `ts` cannot be read.
     pub fn prune_older_than(&self, cutoff_ms: i64) -> Result<Pruned, String> {
         match std::fs::symlink_metadata(&self.dir) {
             Ok(_) => {}
@@ -413,29 +457,66 @@ impl Record {
         f.read_to_end(&mut bytes)
             .map_err(|e| err("cannot read", &path, e))?;
         drop(f);
-        let mut out = Vec::with_capacity(bytes.len());
+        // First the newest `ts` of every check and fingerprint: a line goes
+        // only when all its group is older, whatever the file order, so a
+        // `fail` never goes while an older pass stays. A line of the group
+        // whose `ts` cannot be read keeps the whole group.
+        struct Seen {
+            /// With its newline.
+            len: usize,
+            terminated: bool,
+            ts: Option<i64>,
+            group: Option<usize>,
+        }
+        let mut seen: Vec<Seen> = Vec::new();
+        let mut groups: HashMap<(String, String), usize> = HashMap::new();
+        let mut newest: Vec<i64> = Vec::new();
         let mut rest: &[u8] = &bytes;
         while !rest.is_empty() {
             let (line, next, terminated) = match rest.iter().position(|b| *b == b'\n') {
                 Some(i) => (&rest[..i], &rest[i + 1..], true),
                 None => (rest, &rest[rest.len()..], false),
             };
-            // The same parse the readers use: a line they would ignore is not
-            // judged here either.
-            let ts = serde_json::from_slice::<Entry>(line)
-                .ok()
-                .filter(|e| e.v == FORMAT_VERSION)
+            // The same parse the readers use: a line they would ignore (an
+            // unterminated last line too) is not judged here either.
+            let entry = match parse_line(line) {
+                Line::Entry(e) if terminated => Some(e),
+                _ => None,
+            };
+            let ts = entry
+                .as_ref()
                 .and_then(|e| crate::events::parse_rfc3339(&e.ts));
-            if terminated && ts.is_some_and(|t| t < cutoff_ms) {
+            let group = entry.map(|e| {
+                let next_id = newest.len();
+                let id = *groups.entry((e.check, e.fp)).or_insert(next_id);
+                if id == next_id {
+                    newest.push(i64::MIN);
+                }
+                newest[id] = newest[id].max(ts.unwrap_or(i64::MAX));
+                id
+            });
+            seen.push(Seen {
+                len: line.len() + usize::from(terminated),
+                terminated,
+                ts,
+                group,
+            });
+            rest = next;
+        }
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        for s in &seen {
+            let all_older = s.group.is_some_and(|g| newest[g] < cutoff_ms);
+            if s.terminated && all_older && s.ts.is_some_and(|t| t < cutoff_ms) {
                 stats.dropped += 1;
             } else {
                 stats.kept += 1;
-                if ts.is_none() {
+                if s.ts.is_none() {
                     stats.unreadable_kept += 1;
                 }
-                out.extend_from_slice(&rest[..line.len() + usize::from(terminated)]);
+                out.extend_from_slice(&bytes[at..at + s.len]);
             }
-            rest = next;
+            at += s.len;
         }
         if stats.dropped == 0 {
             return Ok(stats);
@@ -653,24 +734,36 @@ fn parse(bytes: &[u8]) -> Loaded {
         out.ignored.unterminated = 1;
     }
     for raw in lines {
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw) else {
-            out.ignored.unparsable += 1;
-            continue;
-        };
-        if value.get("v").and_then(|v| v.as_u64()) != Some(FORMAT_VERSION) {
-            if value.is_object() && value.get("v").is_some() {
-                out.ignored.unknown_version += 1;
-            } else {
-                out.ignored.unparsable += 1;
-            }
-            continue;
-        }
-        match serde_json::from_value::<Entry>(value) {
-            Ok(e) => out.entries.push(e),
-            Err(_) => out.ignored.unparsable += 1,
+        match parse_line(raw) {
+            Line::Entry(e) => out.entries.push(e),
+            Line::UnknownVersion => out.ignored.unknown_version += 1,
+            Line::Unparsable => out.ignored.unparsable += 1,
         }
     }
     out
+}
+
+/// What one terminated line of the record is to every reader and to prune.
+enum Line {
+    Entry(Entry),
+    UnknownVersion,
+    Unparsable,
+}
+
+fn parse_line(raw: &[u8]) -> Line {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return Line::Unparsable;
+    };
+    if value.get("v").and_then(|v| v.as_u64()) != Some(FORMAT_VERSION) {
+        if value.is_object() && value.get("v").is_some() {
+            return Line::UnknownVersion;
+        }
+        return Line::Unparsable;
+    }
+    match serde_json::from_value::<Entry>(value) {
+        Ok(e) => Line::Entry(e),
+        Err(_) => Line::Unparsable,
+    }
 }
 
 /// The current UTC time as `2026-12-08T10:15:00.123Z`.
@@ -1088,20 +1181,138 @@ mod tests {
         assert!(!l.has_direct_pass("a", "f"));
     }
 
-    // Requirement: RF-REC-1
+    // Requirement: RF-REC-3
     #[test]
-    fn a_later_fail_keeps_the_pass() {
+    fn a_later_fail_ends_the_pass_and_a_newer_pass_restores_it() {
         let t = repo();
         let rec = Record::open(t.path()).unwrap();
         rec.append(&Entry::new("a", FP_A, "pass")).unwrap();
         rec.append(&Entry::new("a", FP_A, "fail")).unwrap();
         rec.append(&Entry::new("a", FP_B, "timeout")).unwrap();
         let l = rec.read().unwrap();
-        assert!(l.has_direct_pass("a", FP_A));
-        assert!(!l.has_direct_pass("a", FP_B));
+        let none = |_: &str| false;
+        assert!(l.standing("a", FP_A, &none).is_failed());
+        assert!(!l.has_direct_pass("a", FP_A));
+        // Only failures: no pass to have ended.
+        assert!(matches!(l.standing("a", FP_B, &none), Standing::NoPass));
         assert_eq!(l.last_result("a").unwrap().outcome, "timeout");
         assert_eq!(l.last_results()["a"].fp, FP_B);
         assert!(l.last_result("nope").is_none());
+        rec.append(&Entry::new("a", FP_A, "flaky")).unwrap();
+        let l = rec.read().unwrap();
+        assert!(l.standing("a", FP_A, &none).is_pass());
+    }
+
+    // Requirement: RF-REC-3
+    #[test]
+    fn the_file_order_decides_not_the_timestamp() {
+        let t = repo();
+        let rec = Record::open(t.path()).unwrap();
+        let mut pass = Entry::new("a", FP_A, "pass");
+        pass.ts = "2026-12-10T00:00:00.000Z".to_string();
+        let mut fail = Entry::new("a", FP_A, "fail");
+        fail.ts = "2026-12-01T00:00:00.000Z".to_string();
+        rec.append(&pass).unwrap();
+        rec.append(&fail).unwrap();
+        let l = rec.read().unwrap();
+        assert!(l.standing("a", FP_A, &|_| false).is_failed());
+    }
+
+    // Requirement: RF-REC-3
+    #[test]
+    fn a_covered_line_that_does_not_hold_is_skipped() {
+        let t = repo();
+        let rec = Record::open(t.path()).unwrap();
+        rec.append(&Entry::new("a", FP_A, "pass")).unwrap();
+        let mut c = Entry::new("a", FP_A, "covered");
+        c.by = Some(FP_B.to_string());
+        rec.append(&c).unwrap();
+        let l = rec.read().unwrap();
+        // The covered line does not hold: the pass before it decides.
+        assert!(l.standing("a", FP_A, &|_| false).is_pass());
+        rec.append(&Entry::new("a", FP_A, "fail")).unwrap();
+        rec.append(&c).unwrap();
+        let l = rec.read().unwrap();
+        // Skipped again: the fail decides. Held: the covered line restores it.
+        assert!(l.standing("a", FP_A, &|_| false).is_failed());
+        assert!(l.standing("a", FP_A, &|by| by == FP_B).is_pass());
+    }
+
+    const OLD: &str = "2020-01-01T00:00:00.000Z";
+    const CUTOFF: i64 = 1_800_000_000_000;
+
+    fn raw_append(rec: &Record, bytes: &[u8]) {
+        rec.ensure_dir().unwrap();
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(rec.file())
+            .unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    // Requirement: RF-REC-3
+    #[test]
+    fn prune_reads_a_line_as_the_readers_do_a_duplicate_key_is_still_a_pass() {
+        let t = repo();
+        let rec = Record::open(t.path()).unwrap();
+        // A repeated key: readers take the last one, so this is a pass line.
+        raw_append(
+            &rec,
+            format!(
+                "{{\"v\":1,\"ts\":\"{OLD}\",\"ts\":\"{OLD}\",\"check\":\"a\",\"fp\":\"{FP_A}\",\"outcome\":\"pass\"}}\n"
+            )
+            .as_bytes(),
+        );
+        let mut fail = Entry::new("a", FP_A, "fail");
+        fail.ts = OLD.to_string();
+        rec.append(&fail).unwrap();
+        let none = |_: &str| false;
+        assert!(rec.read().unwrap().standing("a", FP_A, &none).is_failed());
+        let stats = rec.prune_older_than(CUTOFF).unwrap();
+        // The whole group is old: both lines go, the fail never goes alone.
+        assert_eq!(stats.dropped, 2);
+        let l = rec.read().unwrap();
+        assert!(!l.standing("a", FP_A, &none).is_pass());
+
+        // The pass line is newer than the cutoff: it stays with the group, and
+        // the old fail stays too, so the entry is not turned into a pass.
+        raw_append(
+            &rec,
+            format!(
+                "{{\"v\":1,\"ts\":\"2999-01-01T00:00:00.000Z\",\"ts\":\"2999-01-01T00:00:00.000Z\",\"check\":\"b\",\"fp\":\"{FP_A}\",\"outcome\":\"pass\"}}\n"
+            )
+            .as_bytes(),
+        );
+        let mut fail = Entry::new("b", FP_A, "fail");
+        fail.ts = OLD.to_string();
+        rec.append(&fail).unwrap();
+        assert!(rec.read().unwrap().standing("b", FP_A, &none).is_failed());
+        let stats = rec.prune_older_than(CUTOFF).unwrap();
+        assert_eq!(stats.dropped, 0);
+        assert!(rec.read().unwrap().standing("b", FP_A, &none).is_failed());
+    }
+
+    // Requirement: RF-REC-3
+    #[test]
+    fn prune_keeps_a_line_the_readers_ignore() {
+        let t = repo();
+        let rec = Record::open(t.path()).unwrap();
+        // Invalid UTF-8 in a field nobody reads: the readers cannot parse the
+        // line, so prune does not judge it.
+        let mut line = format!(
+            "{{\"v\":1,\"ts\":\"{OLD}\",\"check\":\"a\",\"fp\":\"{FP_A}\",\"outcome\":\"pass\",\"x\":\""
+        )
+        .into_bytes();
+        line.extend_from_slice(&[0xff, 0xfe]);
+        line.extend_from_slice(b"\"}\n");
+        raw_append(&rec, &line);
+        let before = rec.read().unwrap();
+        assert!(before.entries.is_empty());
+        assert_eq!(before.ignored.unparsable, 1);
+        let stats = rec.prune_older_than(CUTOFF).unwrap();
+        assert_eq!(stats.dropped, 0);
+        assert_eq!(std::fs::read(rec.file()).unwrap(), line);
     }
 
     // Requirement: RF-REC-1

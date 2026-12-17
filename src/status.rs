@@ -2,6 +2,7 @@
 
 use crate::config::Config;
 use crate::fingerprint::{is_computed_error, Fingerprinter, Source};
+use crate::hint::FAILED_TEXT;
 use crate::record::{self, Loaded, Record};
 use crate::repo::{git, Repo};
 use crate::run::{self, Side};
@@ -20,6 +21,18 @@ pub struct Missing {
     pub side: Side,
     /// `None` when the entry's `computed` command failed.
     pub fp: Option<String>,
+    /// Why it is missing, when there is a reason (`failed after its last pass`).
+    pub reason: Option<String>,
+}
+
+impl Missing {
+    /// The name with its reason, for the refusal of the gate.
+    pub fn described(&self) -> String {
+        match &self.reason {
+            Some(r) => format!("{} ({r})", self.key),
+            None => self.key.clone(),
+        }
+    }
 }
 
 /// What `status` found at one commit.
@@ -271,12 +284,14 @@ fn judge_source(
             Err(e) => return Err(format!("check {}: {e}", item.key)),
         };
         entries += 1;
-        if !run::entry_has_pass(&items, &coverers, loaded, i) {
+        let standing = run::entry_standing(&items, &coverers, loaded, i);
+        if !standing.is_pass() {
             missing.push(Missing {
                 name: item.name.clone(),
                 key: item.key.clone(),
                 side: item.side,
                 fp,
+                reason: standing.is_failed().then(|| FAILED_TEXT.to_string()),
             });
         }
     }
@@ -324,6 +339,7 @@ pub fn status(repo: &Repo, git_ref: Option<&str>, json: bool) -> Result<ExitCode
                     "config": match m.side { Side::Local => "local", Side::Protected => "protected" },
                     "outcome": "missing",
                     "fp": m.fp,
+                    "reason": m.reason,
                 })
             })
             .collect();
@@ -340,8 +356,12 @@ pub fn status(repo: &Repo, git_ref: Option<&str>, json: bool) -> Result<ExitCode
     } else {
         let width = j.missing.iter().map(|m| m.name.len()).max().unwrap_or(0);
         for m in &j.missing {
+            let reason = m
+                .reason
+                .as_ref()
+                .map_or(String::new(), |r| format!(": {r}"));
             println!(
-                "{:<9} {:<width$} {}",
+                "{:<9} {:<width$} {}{reason}",
                 "missing",
                 m.name,
                 config_label(m.side)

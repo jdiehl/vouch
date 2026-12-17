@@ -1,10 +1,11 @@
 //! `vouch plan`: what `run` would do, and why. The decision is the one `run`
 //! makes (`prepare`); the hint only words the reason of a `run` line.
 
-use super::{prepare, record, Item, Prepared, Side};
+use super::{prepare, record, Prepared, Side};
 use crate::cli::{PlanArgs, RunArgs};
 use crate::excerpt::{one_line, OUTPUT_BYTES};
 use crate::hint::{self, Change, Reason};
+use crate::record::Standing;
 use crate::repo::{git, Repo};
 use serde_json::{json, Value};
 use std::process::ExitCode;
@@ -20,17 +21,14 @@ pub(super) struct Row {
     reason: Option<Value>,
 }
 
-fn pass_time(p: &Prepared, item: &Item) -> String {
-    let Ok(fp) = &item.fp else {
+fn pass_time(p: &Prepared, x: usize) -> String {
+    if p.items[x].fp.is_err() {
         return String::new();
-    };
-    p.loaded
-        .entries
-        .iter()
-        .rev()
-        .find(|e| e.check == item.name && &e.fp == fp && e.is_pass())
-        .map(|e| format!("passed {}", e.ts))
-        .unwrap_or_default()
+    }
+    match super::entry_standing(&p.items, &p.coverers, &p.loaded, x) {
+        Standing::Pass(e) => format!("passed {}", e.ts),
+        _ => String::new(),
+    }
 }
 
 /// The plan line of entry `i`, which must have a run command. When the
@@ -57,7 +55,12 @@ pub(super) fn row_for(p: &mut Prepared, i: usize) -> Result<Row, String> {
     } else if p.sel.runs[i] {
         row.action = "run";
         let touch = p.sel.touch.as_ref().and_then(|t| t[i].clone());
-        if let Some(t) = touch {
+        let failed = super::entry_standing(&p.items, &p.coverers, &p.loaded, i).is_failed();
+        if failed {
+            // The reason that takes precedence over the others.
+            row.text = Reason::Failed.text();
+            row.reason = Some(Reason::Failed.json());
+        } else if let Some(t) = touch {
             row.text = t.text();
             row.reason = Some(t.json());
         } else {
@@ -86,7 +89,7 @@ pub(super) fn row_for(p: &mut Prepared, i: usize) -> Result<Row, String> {
         }
     } else if p.sel.cached[i] {
         row.action = "cached";
-        row.text = pass_time(p, &p.items[i]);
+        row.text = pass_time(p, i);
     }
     // Reason texts can hold command output or hint contents: one line,
     // bounded.

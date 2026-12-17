@@ -425,11 +425,10 @@ fn decide_update(ctx: &Ctx, old: &str, new: &str) -> Result<(), String> {
     for (c, _) in &commits {
         let j = status::judge_with(root, c, branch, protected.clone(), &loaded)?;
         if !j.passed() {
-            let names: Vec<&str> = j.missing.iter().map(|m| m.key.as_str()).collect();
             return Err(format!(
                 "{} has no pass for {}; {branch} stays at {}\n  {}",
                 short(c),
-                names.join(", "),
+                named(&j.missing),
                 if old.is_empty() {
                     "nothing"
                 } else {
@@ -440,6 +439,16 @@ fn decide_update(ctx: &Ctx, old: &str, new: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The missing entries a refusal names, with their reasons: at most 5.
+fn named(missing: &[status::Missing]) -> String {
+    const SHOWN: usize = 5;
+    let mut names: Vec<String> = missing.iter().take(SHOWN).map(|m| m.described()).collect();
+    if missing.len() > SHOWN {
+        names.push(format!("and {} more", missing.len() - SHOWN));
+    }
+    names.join(", ")
 }
 
 /// `reference-transaction <state>`: refs on stdin as `<old> <new> <ref>`.
@@ -593,15 +602,9 @@ fn pre_commit_decide(ctx: &Ctx, _old: &str) -> Result<(), String> {
         ));
     }
     if !ij.judgement.passed() {
-        let names: Vec<&str> = ij
-            .judgement
-            .missing
-            .iter()
-            .map(|m| m.key.as_str())
-            .collect();
         return Err(format!(
             "the staged content has no pass for {}: run `vouch run` outside the sandbox, then commit again",
-            names.join(", ")
+            named(&ij.judgement.missing)
         ));
     }
     Ok(())

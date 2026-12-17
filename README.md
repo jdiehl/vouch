@@ -62,6 +62,7 @@ src/main.rs: run test (src/**)
 - `vouch run` runs the checks that have no pass for their current fingerprint, and records the passes.
 - `vouch status` says whether a commit (default `HEAD`) passed, `vouch plan` what a run would run and why, `vouch which <file>` which checks a file selects.
 - `vouch hooks install --dir .` installs the gate; `vouch hooks status` and `vouch doctor` report what is wrong with the setup. The first merge after `hooks install` needs one full `vouch run`.
+- The latest result decides: a check that fails or times out after a pass on the same inputs is no longer passed (`status` says `failed after its last pass`, the gate refuses, `run` runs it again), until a newer pass restores it. Rerunning a flaky check until it passes restores the pass too.
 - `vouch --help` and `vouch <command> --help` list every command and option.
 
 `vouch run` writes the record, so an agent whose sandbox denies writes to it (see the deny rules below) must run it outside the sandbox: a record write failure exits 2. In Claude Code, allow `Bash(vouch run --dir *)` as a permission rule and let it run outside the sandbox; `--dir` is always the last argument, so the rule allows no other trailing option. `status`, `plan`, `which` and the hooks only read the record and work inside the sandbox.
@@ -88,7 +89,6 @@ Agents then cannot write the common git config (no `git push -u`, `git branch -u
 
 Specified in `docs/specs/vouch.md`; not built yet.
 
-- The latest result decides: a check that fails after a pass on the same inputs is no longer passed (decision 0004).
 - `vouch status main --since origin/main` audits the commits that landed: ancestor, no merge commit, every commit passed. It finds what the hooks cannot see, such as `git branch -C <other> main`. Run it after every landing and before a push. A repository that adopts vouch uses the adoption commit as the first base, because older commits have no passes. An unpassed commit gets a recovery message: check it out detached in a worktree, run `vouch run --against <commit>^`, repeat the audit.
 - `vouch status <commit> --against <commit>^` lists every check a landed commit lacks, as the audit judges it. The audit prints the commit its base resolved to: compare it with the one you expect, because a local ref can be moved. If a landing changes a check, land one commit at a time: the audit judges each commit by its parent's config, the gate by the old tip's, so a correct landing of several can be red.
 - `status` and `run` print `vouch: warning: gate off: <reason>` when the hooks are missing or replaced. After upgrading vouch, run `vouch hooks install` again: `hooks status` reports a hook written by an older version (the gate stays on).

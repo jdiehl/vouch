@@ -86,6 +86,9 @@ impl Change {
     }
 }
 
+/// The words of the reason `failed`, in `plan` and in `status`.
+pub const FAILED_TEXT: &str = "failed after its last pass";
+
 /// Why a check has no pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reason {
@@ -94,6 +97,9 @@ pub enum Reason {
     Global(String),
     Env(String),
     Version(String),
+    /// The current fingerprint had a pass and its last effective line is
+    /// `fail` or `timeout`.
+    Failed,
     None,
 }
 
@@ -152,6 +158,7 @@ impl Reason {
             Reason::Global(_) => "global",
             Reason::Env(_) => "env",
             Reason::Version(_) => "version",
+            Reason::Failed => "failed",
             Reason::None => "none",
         }
     }
@@ -174,6 +181,7 @@ impl Reason {
             Reason::Global(p) => format!("global input {p} changed"),
             Reason::Env(n) => format!("env {n} changed"),
             Reason::Version(n) => format!("version {n} changed"),
+            Reason::Failed => FAILED_TEXT.to_string(),
             Reason::None => "no pass recorded".to_string(),
         }
     }

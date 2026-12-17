@@ -629,8 +629,11 @@ const BIG_SMALL: &str = "[check.big]\nrun = \"true\"\ninputs = [\"a.txt\"]\n\n[c
 
 #[test]
 fn coverage_does_not_cross_sides_when_the_covers_differ() {
-    let r = repo(BIG_SMALL, &[("a.txt", "a\n")]);
-    let local = BIG_SMALL.replace(
+    // `small@main` fails after `big` has covered `small`: a failure that comes
+    // first would keep the covered line away (the same name and fingerprint).
+    let slow = BIG_SMALL.replace("exit 1", "sleep 1; exit 1");
+    let r = repo(&slow, &[("a.txt", "a\n")]);
+    let local = slow.replace(
         "inputs = [\"a.txt\"]\n\n[check.small]",
         "inputs = [\"a.txt\"]\ncovers = [\"small\"]\n\n[check.small]",
     );
