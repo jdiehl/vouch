@@ -374,7 +374,12 @@ fn prune_drops_old_lines_and_keeps_what_it_cannot_read() {
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert!(!names.iter().any(|n| n.contains("prune")), "{names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("prune") && n != "prune.json"),
+        "{names:?}"
+    );
 }
 
 #[test]
@@ -594,6 +599,22 @@ fn doctor_reports_and_prune_removes_a_stale_temp_file() {
     assert!(std::fs::symlink_metadata(&link).is_err());
     assert!(alive.exists());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
+}
+
+#[test]
+fn doctor_reports_and_prune_removes_a_stale_temp_file_of_prune_json() {
+    let t = installed();
+    let d = t.path();
+    set_record(d, &format!("{NEW}\n"));
+    let dead = record_dir(d).join("prune.json.tmp-2147483646");
+    std::fs::write(&dead, "junk").unwrap();
+    let o = vouch(d, &["doctor"]);
+    assert_eq!(code(&o), 1, "{}", out(&o));
+    assert!(out(&o).contains("prune.json.tmp-2147483646"), "{}", out(&o));
+    let o = vouch(d, &["prune"]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("1 stale temp file(s)"), "{}", out(&o));
+    assert!(!dead.exists());
 }
 
 #[test]

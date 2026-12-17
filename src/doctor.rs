@@ -1,7 +1,7 @@
 //! `vouch doctor`: checks the setup and names the remedy of each problem.
 
 use crate::hooks;
-use crate::record::Record;
+use crate::record::{PruneState, Record};
 use crate::repo::Repo;
 use std::process::ExitCode;
 
@@ -51,6 +51,12 @@ pub fn doctor(repo: &Repo, json: bool) -> Result<ExitCode, String> {
                     "{} line(s) of {} have an unknown `v`; they come from a newer vouch: upgrade vouch",
                     ig.unknown_version,
                     file.display()
+                ));
+            }
+            if let PruneState::Corrupt(why) = rec.read_prune()? {
+                problems.push(format!(
+                    "{} is corrupt: {why}; the audit cannot tell what was pruned and calls every missing commit possibly pruned: the next `vouch prune` that drops lines rewrites it",
+                    rec.dir().join("prune.json").display()
                 ));
             }
             if ig.unterminated > 0 {

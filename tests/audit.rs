@@ -125,17 +125,19 @@ fn a_passed_range_exits_0_and_prints_the_base() {
         text.contains("vouch status: pass: 2 commits passed"),
         "{text}"
     );
+    assert!(text.contains("(0 audited earlier)"), "{text}");
+    // The text run kept both passes.
     let (c, v) = audit_json(d, "main", "HEAD~2");
     assert_eq!(c, 0);
     assert_eq!(v["since"], base);
     assert_eq!(v["ancestor"], true);
     assert_eq!(v["verdict"], "pass");
-    assert_eq!(result_of(&v, &one), "pass");
-    assert_eq!(result_of(&v, &two), "pass");
+    assert_eq!(result_of(&v, &one), "audited");
+    assert_eq!(result_of(&v, &two), "audited");
     assert!(v["gate"].is_null() && v["gate_reason"].is_null());
     assert_eq!(v["audited_written"], 0);
     assert!(v["audit_note"].is_null());
-    assert!(v["commits"][0]["pass_may_be_pruned"].is_null());
+    assert_eq!(v["commits"][0]["pass_may_be_pruned"], false);
 }
 
 // Requirement: RF-AUD-1
@@ -219,7 +221,8 @@ fn a_merge_commit_in_the_range_exits_1_and_the_others_are_still_judged() {
     assert!(merges[0].contains(short(&merge)), "{text}");
     let (_, v) = audit_json(d, "main", &old);
     assert_eq!(result_of(&v, &merge), "merge");
-    assert_eq!(result_of(&v, &after), "pass");
+    // The first audit kept the pass of the commit before the merge.
+    assert_eq!(result_of(&v, &after), "audited");
 }
 
 // ---- budget ----
@@ -254,12 +257,19 @@ fn fifty_unpassed_commits_stay_under_12000_bytes() {
         "{verdict}"
     );
     assert!(verdict.contains("and 45 more"), "{verdict}");
-    // The "more" line stands before the verdict.
+    // The "more" line stands before the causes sentence and the verdict.
     let more = text
         .lines()
         .position(|l| l.contains("more commits"))
         .unwrap();
-    assert_eq!(more + 2, text.lines().count(), "{text}");
+    assert_eq!(more + 3, text.lines().count(), "{text}");
+    assert!(
+        text.lines()
+            .nth(more + 1)
+            .unwrap()
+            .starts_with("vouch: a missing pass can have these causes"),
+        "{text}"
+    );
 }
 
 // Requirement: RF-AUD-1
@@ -314,8 +324,11 @@ fn long_non_ascii_names_and_config_errors_are_cut_on_a_character() {
     assert_eq!(code(&o), 1, "{}", err(&o));
     let text = String::from_utf8(o.stdout.clone()).expect("stdout is UTF-8");
     assert!(text.len() < 12_000);
+    // Every line but the causes sentence and the verdict is cut to 200.
     for l in text.lines() {
-        assert!(l.chars().count() <= 200, "{l}");
+        if !l.starts_with("vouch: a missing pass can have") {
+            assert!(l.chars().count() <= 200, "{l}");
+        }
     }
     let (_, v) = audit_json(d, "main", &old);
     assert_eq!(result_of(&v, &long), "error");
@@ -825,7 +838,7 @@ fn each_bad_commit_gets_its_own_line_and_the_others_are_still_judged() {
     let o = audit(d, "main", &base);
     assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
     let (_, v) = audit_json(d, "main", &base);
-    assert_eq!(result_of(&v, &good), "pass");
+    assert_eq!(result_of(&v, &good), "audited");
     assert_eq!(result_of(&v, &invalid), "error");
     assert_eq!(result_of(&v, &none), "error");
     assert_eq!(result_of(&v, &still), "error");

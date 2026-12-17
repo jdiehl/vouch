@@ -3,7 +3,7 @@
 
 use crate::repo;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
@@ -14,6 +14,17 @@ pub const FORMAT_VERSION: u64 = 1;
 pub const MAX_LINE: usize = 4096;
 const RECORD_FILE: &str = "record.jsonl";
 const LOCK_FILE: &str = "lock";
+const PRUNE_FILE: &str = "prune.json";
+/// Between `prune.json` and the pid in the name of its temp file.
+const PRUNE_TEMP: &str = ".tmp-";
+/// What every trust refusal starts with.
+const UNTRUSTED: &str = "the record cannot be trusted";
+
+/// Whether `message` is a refusal of the trust rule (exit 2 for the audit),
+/// not a plain I/O error.
+pub fn is_untrusted(message: &str) -> bool {
+    message.starts_with(UNTRUSTED)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -71,7 +82,51 @@ impl Ignored {
 #[derive(Debug, Default)]
 pub struct Loaded {
     pub entries: Vec<Entry>,
+    /// The commits of the audited lines. Only the audit reads this.
+    pub audited: HashSet<String>,
     pub ignored: Ignored,
+}
+
+/// What `prune.json` says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PruneState {
+    /// No file: nothing was ever dropped.
+    None,
+    /// A `prune` dropped lines.
+    Known { ts: String, cutoff: String },
+    /// The file exists and cannot be read: no cutoff is known.
+    Corrupt(String),
+}
+
+impl PruneState {
+    /// Whether a pass may have been dropped.
+    pub fn may_have_pruned(&self) -> bool {
+        !matches!(self, PruneState::None)
+    }
+}
+
+/// `(ts, cutoff, cutoff in ms)` of a `prune.json`, or why it is corrupt.
+fn parse_prune(bytes: &[u8]) -> Result<(String, String, i64), String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "it is not JSON".to_string())?;
+    match v.get("v").and_then(|v| v.as_u64()) {
+        Some(FORMAT_VERSION) => {}
+        Some(n) => return Err(format!("unknown v {n}")),
+        None => return Err("no readable v".to_string()),
+    }
+    let cutoff = v
+        .get("cutoff")
+        .and_then(|c| c.as_str())
+        .filter(|c| crate::events::parse_rfc3339(c).is_some())
+        .ok_or_else(|| "no readable cutoff".to_string())?;
+    let ms = crate::events::parse_rfc3339(cutoff).unwrap_or(i64::MIN);
+    // A `ts` that is not a time is not printed: it counts as missing.
+    let ts = v
+        .get("ts")
+        .and_then(|t| t.as_str())
+        .filter(|t| crate::events::parse_rfc3339(t).is_some())
+        .unwrap_or("an unknown time");
+    Ok((ts.to_string(), cutoff.to_string(), ms))
 }
 
 /// What the lines of one check and fingerprint decide.
@@ -296,9 +351,16 @@ impl Record {
     pub fn verify_trust(&self) -> Result<(), String> {
         let euid = unsafe { libc::geteuid() };
         for path in std::iter::once(self.dir.clone()).chain(
-            [RECORD_FILE, LOCK_FILE, "events.jsonl", "hints", "logs"]
-                .iter()
-                .map(|n| self.dir.join(n)),
+            [
+                RECORD_FILE,
+                LOCK_FILE,
+                PRUNE_FILE,
+                "events.jsonl",
+                "hints",
+                "logs",
+            ]
+            .iter()
+            .map(|n| self.dir.join(n)),
         ) {
             match std::fs::symlink_metadata(&path) {
                 Ok(meta) => check_path(&path, &meta, euid)?,
@@ -409,6 +471,82 @@ impl Record {
         Ok(Some(bytes))
     }
 
+    /// Append the audited line of `commit` (the full id), under the lock.
+    pub fn append_audited(&self, commit: &str, wt: &str) -> Result<(), String> {
+        let mut line = serde_json::to_vec(&serde_json::json!({
+            "v": FORMAT_VERSION,
+            "ts": now_ts(),
+            "kind": "audited",
+            "commit": commit,
+            "wt": wt,
+        }))
+        .map_err(|e| format!("record line: {e}"))?;
+        line.push(b'\n');
+        self.append_line(RECORD_FILE, &line)
+    }
+
+    /// The record and then `prune.json`, in that order: a prune writes
+    /// `prune.json` before it replaces the record, so a line missing from
+    /// what was read first is already covered by the cutoff read second.
+    pub fn read_with_prune(&self) -> Result<(Loaded, PruneState), String> {
+        self.read_with_prune_between(|| {})
+    }
+
+    /// [`Record::read_with_prune`] with `between` run after the first read
+    /// and before the second (where a concurrent prune would land).
+    fn read_with_prune_between(
+        &self,
+        between: impl FnOnce(),
+    ) -> Result<(Loaded, PruneState), String> {
+        let loaded = self.read()?;
+        between();
+        let prune = self.read_prune()?;
+        Ok((loaded, prune))
+    }
+
+    /// What `prune.json` says. A file that cannot be read for a reason other
+    /// than the trust rule is [`PruneState::Corrupt`]; the trust rule is an
+    /// `Err`, as for the record.
+    pub fn read_prune(&self) -> Result<PruneState, String> {
+        match self.read_file(PRUNE_FILE) {
+            Ok(None) => Ok(PruneState::None),
+            Ok(Some(bytes)) => Ok(match parse_prune(&bytes) {
+                Ok((ts, cutoff, _)) => PruneState::Known { ts, cutoff },
+                Err(why) => PruneState::Corrupt(why),
+            }),
+            Err(e) if is_untrusted(&e) => Err(e),
+            Err(e) => Ok(PruneState::Corrupt(e)),
+        }
+    }
+
+    /// Write `prune.json` (mode 0600, temp file and rename) for a prune that
+    /// drops `dropped` lines older than `cutoff_ms`; the cutoff stays the
+    /// later of this one and the file's, when that can be read. Called under
+    /// the lock.
+    fn write_prune_json(&self, cutoff_ms: i64, dropped: usize) -> Result<(), String> {
+        let path = self.dir.join(PRUNE_FILE);
+        let err = |what: &str, e: std::io::Error| format!("{what} {}: {e}", path.display());
+        let old = match self.read_file(PRUNE_FILE) {
+            Ok(Some(bytes)) => parse_prune(&bytes).ok().map(|(_, _, ms)| ms),
+            Ok(None) => None,
+            Err(e) if is_untrusted(&e) => return Err(e),
+            Err(_) => None,
+        };
+        let cutoff = old.map_or(cutoff_ms, |o| o.max(cutoff_ms));
+        let body = serde_json::json!({
+            "v": FORMAT_VERSION,
+            "ts": now_ts(),
+            "cutoff": format_ms(cutoff),
+            "dropped": dropped,
+        });
+        let tmp = self
+            .dir
+            .join(format!("{PRUNE_FILE}{PRUNE_TEMP}{}", std::process::id()));
+        let mut text = body.to_string().into_bytes();
+        text.push(b'\n');
+        replace_file(&self.dir, &tmp, &path, &text).map_err(|e| err("cannot write", e))
+    }
+
     /// Rewrite `record.jsonl` without the lines of the check and fingerprint
     /// groups whose every line has a `ts` before `cutoff_ms` (epoch
     /// milliseconds), under the exclusive lock the appends take: temp file in
@@ -465,6 +603,8 @@ impl Record {
             /// With its newline.
             len: usize,
             terminated: bool,
+            /// An audited line, which is always kept.
+            audited: bool,
             ts: Option<i64>,
             group: Option<usize>,
         }
@@ -479,9 +619,10 @@ impl Record {
             };
             // The same parse the readers use: a line they would ignore (an
             // unterminated last line too) is not judged here either.
-            let entry = match parse_line(line) {
-                Line::Entry(e) if terminated => Some(e),
-                _ => None,
+            let (entry, audited) = match parse_line(line) {
+                Line::Entry(e) if terminated => (Some(e), false),
+                Line::Audited(_) if terminated => (None, true),
+                _ => (None, false),
             };
             let ts = entry
                 .as_ref()
@@ -498,6 +639,7 @@ impl Record {
             seen.push(Seen {
                 len: line.len() + usize::from(terminated),
                 terminated,
+                audited,
                 ts,
                 group,
             });
@@ -511,7 +653,7 @@ impl Record {
                 stats.dropped += 1;
             } else {
                 stats.kept += 1;
-                if s.ts.is_none() {
+                if !s.audited && s.ts.is_none() {
                     stats.unreadable_kept += 1;
                 }
                 out.extend_from_slice(&bytes[at..at + s.len]);
@@ -521,25 +663,13 @@ impl Record {
         if stats.dropped == 0 {
             return Ok(stats);
         }
+        // The cutoff goes first: a crash after it leaves a cutoff for lines
+        // that are all still there, never lines gone without a cutoff.
+        self.write_prune_json(cutoff_ms, stats.dropped)?;
         let tmp = self
             .dir
             .join(format!("{RECORD_FILE}.prune-{}", std::process::id()));
-        let written = (|| -> std::io::Result<()> {
-            let mut t = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&tmp)?;
-            t.write_all(&out)?;
-            t.sync_all()?;
-            std::fs::rename(&tmp, &path)?;
-            File::open(&self.dir)?.sync_all()
-        })();
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err("cannot rewrite", &path, e));
-        }
+        replace_file(&self.dir, &tmp, &path, &out).map_err(|e| err("cannot rewrite", &path, e))?;
         Ok(stats)
     }
 
@@ -547,14 +677,17 @@ impl Record {
     /// is not alive, or the file was last modified over an hour ago. Looks at
     /// the directory entries themselves, never through a symlink.
     pub fn stale_prune_temps(&self) -> Vec<PathBuf> {
-        let prefix = format!("{RECORD_FILE}.prune-");
+        let prefixes = [
+            format!("{RECORD_FILE}.prune-"),
+            format!("{PRUNE_FILE}{PRUNE_TEMP}"),
+        ];
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };
         let mut found = Vec::new();
         for e in rd.filter_map(|e| e.ok()) {
             let name = e.file_name().to_string_lossy().into_owned();
-            let Some(pid) = name.strip_prefix(&prefix) else {
+            let Some(pid) = prefixes.iter().find_map(|p| name.strip_prefix(p.as_str())) else {
                 continue;
             };
             let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
@@ -581,6 +714,29 @@ impl Record {
         found.sort();
         found
     }
+}
+
+/// Replace `dest` with `body`: a new temp file `tmp` (mode 0600, never a
+/// symlink, never one that exists), fsync, rename, fsync of `dir`. A temp file
+/// that could not be created is somebody else's and stays; one that was
+/// created is removed when a later step fails.
+fn replace_file(dir: &Path, tmp: &Path, dest: &Path, body: &[u8]) -> std::io::Result<()> {
+    let mut t = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(tmp)?;
+    let done = (|| -> std::io::Result<()> {
+        t.write_all(body)?;
+        t.sync_all()?;
+        std::fs::rename(tmp, dest)
+    })();
+    if let Err(e) = done {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
+    }
+    File::open(dir)?.sync_all()
 }
 
 /// What `prune_older_than` did with the lines.
@@ -671,7 +827,7 @@ mod acl {
 
 fn refuse(path: &Path, why: &str) -> String {
     format!(
-        "the record cannot be trusted: {}: {why}; fix it (for example `chmod go-w`, `chown` to yourself) or remove it, and run vouch again",
+        "{UNTRUSTED}: {}: {why}; fix it (for example `chmod go-w`, `chown` to yourself) or remove it, and run vouch again",
         path.display()
     )
 }
@@ -736,6 +892,9 @@ fn parse(bytes: &[u8]) -> Loaded {
     for raw in lines {
         match parse_line(raw) {
             Line::Entry(e) => out.entries.push(e),
+            Line::Audited(c) => {
+                out.audited.insert(c);
+            }
             Line::UnknownVersion => out.ignored.unknown_version += 1,
             Line::Unparsable => out.ignored.unparsable += 1,
         }
@@ -746,6 +905,8 @@ fn parse(bytes: &[u8]) -> Loaded {
 /// What one terminated line of the record is to every reader and to prune.
 enum Line {
     Entry(Entry),
+    /// An audited line, with the commit id it names.
+    Audited(String),
     UnknownVersion,
     Unparsable,
 }
@@ -760,18 +921,35 @@ fn parse_line(raw: &[u8]) -> Line {
         }
         return Line::Unparsable;
     }
-    match serde_json::from_value::<Entry>(value) {
+    match serde_json::from_value::<Entry>(value.clone()) {
         Ok(e) => Line::Entry(e),
-        Err(_) => Line::Unparsable,
+        Err(_) => match audited_commit(&value) {
+            Some(c) => Line::Audited(c),
+            None => Line::Unparsable,
+        },
     }
+}
+
+/// The commit of an audited line: `kind` is `audited` and `commit` a full
+/// object id (40 or 64 lowercase hex digits).
+fn audited_commit(value: &serde_json::Value) -> Option<String> {
+    if value.get("kind").and_then(|k| k.as_str()) != Some("audited") {
+        return None;
+    }
+    let c = value.get("commit")?.as_str()?;
+    let hex = c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (hex && matches!(c.len(), 40 | 64)).then(|| c.to_string())
 }
 
 /// The current UTC time as `2026-12-08T10:15:00.123Z`.
 pub fn now_ts() -> String {
-    let d = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = d.as_secs() as i64;
+    format_ms(crate::events::now_ms())
+}
+
+/// `ms` since the epoch as `2026-12-08T10:15:00.123Z`.
+pub fn format_ms(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let millis = ms.rem_euclid(1000);
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     // Civil date from days since 1970-01-01.
     let z = days + 719_468;
@@ -788,7 +966,7 @@ pub fn now_ts() -> String {
         rem / 3600,
         rem % 3600 / 60,
         rem % 60,
-        d.subsec_millis()
+        millis
     )
 }
 
@@ -1249,6 +1427,71 @@ mod tests {
             .open(rec.file())
             .unwrap();
         f.write_all(bytes).unwrap();
+    }
+
+    // Requirement: RF-AUD-4
+    #[test]
+    fn a_crash_between_prune_json_and_the_rename_loses_no_line_and_keeps_the_cutoff() {
+        let t = repo();
+        let rec = Record::open(t.path()).unwrap();
+        let old =
+            r#"{"v":1,"ts":"2000-01-01T00:00:00.000Z","check":"a","fp":"f","outcome":"pass"}"#;
+        raw_append(&rec, format!("{old}\n").as_bytes());
+        rec.append(&Entry::new("b", FP_B, "pass")).unwrap();
+        let before = std::fs::read(rec.file()).unwrap();
+        let cutoff = 1_000_000_000_000;
+        // The temp file of the record is taken (by a process that is alive:
+        // this one), so the replacement fails after `prune.json` is written.
+        let taken = rec
+            .dir
+            .join(format!("{RECORD_FILE}.prune-{}", std::process::id()));
+        std::fs::write(&taken, "not the prune's own").unwrap();
+        let e = rec.prune_older_than(cutoff).unwrap_err();
+        assert!(e.contains("cannot rewrite"), "{e}");
+        // A temp file the prune did not create is not unlinked.
+        assert_eq!(
+            std::fs::read_to_string(&taken).unwrap(),
+            "not the prune's own"
+        );
+        std::fs::remove_file(&taken).unwrap();
+        // The cutoff is written, the record is as it was.
+        assert_eq!(std::fs::read(rec.file()).unwrap(), before);
+        match rec.read_prune().unwrap() {
+            PruneState::Known { cutoff: c, .. } => assert!(c.starts_with("2001-09-09"), "{c}"),
+            other => panic!("{other:?}"),
+        }
+        // The pass of `a` is still there, and a prune that finishes later
+        // drops it with the same or a later cutoff.
+        assert!(rec.read().unwrap().has_direct_pass("a", "f"));
+        let p = rec.prune_older_than(cutoff).unwrap();
+        assert_eq!(p.dropped, 1);
+        assert!(!rec.read().unwrap().has_direct_pass("a", "f"));
+        assert!(matches!(
+            rec.read_prune().unwrap(),
+            PruneState::Known { .. }
+        ));
+    }
+
+    // Requirement: RF-AUD-4
+    #[test]
+    fn a_prune_between_the_two_reads_never_shows_no_line_and_no_cutoff() {
+        let t = repo();
+        let rec = Record::open(t.path()).unwrap();
+        let old =
+            r#"{"v":1,"ts":"2000-01-01T00:00:00.000Z","check":"a","fp":"f","outcome":"pass"}"#;
+        raw_append(&rec, format!("{old}\n").as_bytes());
+        let (loaded, prune) = rec
+            .read_with_prune_between(|| {
+                assert_eq!(rec.prune_older_than(CUTOFF).unwrap().dropped, 1);
+            })
+            .unwrap();
+        // The record was read before the prune and `prune.json` after it:
+        // a line the audit does not see is always covered by a cutoff.
+        assert!(
+            loaded.has_direct_pass("a", "f") || matches!(prune, PruneState::Known { .. }),
+            "the pass is gone and no cutoff says so: {prune:?}"
+        );
+        assert!(matches!(prune, PruneState::Known { .. }), "{prune:?}");
     }
 
     // Requirement: RF-REC-3

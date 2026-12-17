@@ -393,7 +393,15 @@ fn decide_update(ctx: &Ctx, old: &str, new: &str) -> Result<(), String> {
                     "refs/heads/{branch} is not made a symbolic ref"
                 ))
             }
-            _ => return Err(format!("cannot compare {} with {}", short(&old), short(new))),
+            _ => {
+                let why = crate::excerpt::first_line(&anc.stderr, 200);
+                let sep = if why.is_empty() { "" } else { ": " };
+                return Err(format!(
+                    "cannot compare {} with {}{sep}{why}",
+                    short(&old),
+                    short(new)
+                ));
+            }
         }
         let list = git_text(
             root,

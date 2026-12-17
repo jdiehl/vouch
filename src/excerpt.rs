@@ -114,6 +114,14 @@ pub fn one_line(s: &str, max: usize) -> String {
     out
 }
 
+/// The first non-empty line of `bytes` (git's stderr), cut to `max`
+/// characters; empty when there is none.
+pub fn first_line(bytes: &[u8], max: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+    line.map_or_else(String::new, |l| one_line(l, max))
+}
+
 /// Read one line into `buf`, keeping at most `keep` bytes of it and dropping
 /// the rest up to the newline. False at the end of the input.
 fn read_line_bounded(
@@ -344,6 +352,16 @@ pub fn more_cost(check: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_line_takes_the_first_non_empty_line_and_cuts_it() {
+        assert_eq!(first_line(b"", 50), "");
+        assert_eq!(first_line(b"\n  \n", 50), "");
+        assert_eq!(first_line(b"\n fatal: x \nmore\n", 50), "fatal: x");
+        let long = "é".repeat(300);
+        assert!(first_line(long.as_bytes(), 20).chars().count() <= 20);
+        assert_eq!(first_line(b"\xff bad\nnext", 50).lines().count(), 1);
+    }
 
     fn m() -> Matchers {
         Matchers::new(&["FAIL".to_string()], &["warn".to_string()]).unwrap()

@@ -1,9 +1,9 @@
 //! `vouch status <ref> --since <base>`: the audit of the commits that landed.
 
 use crate::config::{Check, Config};
-use crate::excerpt::{one_line, OUTPUT_BYTES};
+use crate::excerpt::{first_line, one_line, OUTPUT_BYTES};
 use crate::fingerprint::Memo;
-use crate::record::Record;
+use crate::record::{is_untrusted, PruneState, Record};
 use crate::refname::{resolve_commit, shown};
 use crate::repo::{git, Repo};
 use crate::run;
@@ -30,6 +30,8 @@ const NAME_CHARS: usize = 80;
 /// What the audit found at one commit.
 enum Outcome {
     Pass,
+    /// Passed in an earlier audit: its passes are not judged again.
+    Audited,
     Missing(Judgement),
     Merge,
     Error(String),
@@ -204,11 +206,15 @@ fn is_ancestor(root: &Path, base: &str, tip: &str) -> Result<bool, String> {
     match o.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(format!(
-            "cannot compare {} with {}",
-            short(base),
-            short(tip)
-        )),
+        _ => {
+            let why = first_line(&o.stderr, LINE_CHARS);
+            let sep = if why.is_empty() { "" } else { ": " };
+            Err(format!(
+                "cannot compare {} with {}{sep}{why}",
+                short(base),
+                short(tip)
+            ))
+        }
     }
 }
 
@@ -237,6 +243,30 @@ fn range(root: &Path, base: &str, tip: &str) -> Result<Vec<(String, Vec<String>)
         .collect())
 }
 
+/// The parents named in the commit object itself.
+fn object_parents(root: &Path, commit: &str) -> Result<Vec<String>, String> {
+    let o = git_ok(root, &["cat-file", "commit", commit])?;
+    if !o.status.success() {
+        return Err(format!("cannot read commit {}", short(commit)));
+    }
+    let text = String::from_utf8_lossy(&o.stdout);
+    Ok(text
+        .lines()
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.strip_prefix("parent "))
+        .map(str::to_string)
+        .collect())
+}
+
+/// Whether git cuts the history short (a shallow clone or a `shallow` file).
+fn is_shallow(root: &Path) -> Result<bool, String> {
+    let o = git_ok(root, &["rev-parse", "--is-shallow-repository"])?;
+    if !o.status.success() {
+        return Err("cannot tell whether the repository is shallow".to_string());
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
 /// Judge one commit; the changed config it brings is added to `weakened`.
 fn judge_commit(
     root: &Path,
@@ -248,6 +278,17 @@ fn judge_commit(
     weakened: &mut Vec<Weakened>,
 ) -> Outcome {
     let sh = short(commit);
+    // A `shallow` file hides parents: a commit would be judged as a root, by
+    // its own config, though its parent's config protects it.
+    match object_parents(root, commit) {
+        Ok(p) if p == parents => {}
+        Ok(_) => {
+            return Outcome::Error(format!(
+                "the parents of {sh} that git lists are not those of the commit (a shallow repository?)"
+            ))
+        }
+        Err(m) => return Outcome::Error(m),
+    }
     let own = configs.get(commit, "the commit");
     let parent = parents
         .first()
@@ -273,6 +314,11 @@ fn judge_commit(
         } else {
             format!("no vouch.toml in {sh} or its parent")
         });
+    }
+    // Only the passes are skipped: the merge ban and the config errors above
+    // and the ancestry were checked for this commit too.
+    if loaded.audited.contains(commit) {
+        return Outcome::Audited;
     }
     match judge_with_local(root, commit, &label, own, protected, loaded, memo) {
         Ok(j) if j.passed() => Outcome::Pass,
@@ -301,7 +347,11 @@ fn missing_detail(j: &Judgement) -> String {
 
 impl Audited {
     fn violation(&self) -> bool {
-        !matches!(self.result, Outcome::Pass)
+        !matches!(self.result, Outcome::Pass | Outcome::Audited)
+    }
+
+    fn missing(&self) -> bool {
+        matches!(self.result, Outcome::Missing(_))
     }
 
     fn line(&self) -> String {
@@ -309,7 +359,7 @@ impl Audited {
             Outcome::Merge => ("merge", "merge commit".to_string()),
             Outcome::Error(m) => ("error", m.clone()),
             Outcome::Missing(j) => ("missing", missing_detail(j)),
-            Outcome::Pass => ("pass", String::new()),
+            Outcome::Pass | Outcome::Audited => ("pass", String::new()),
         };
         one_line(
             &format!("{kind:<9} {} {detail}", short(&self.commit)),
@@ -320,10 +370,11 @@ impl Audited {
     /// The JSON of the commit with at most `cap.0` entries of `missing` and
     /// `cap.1` characters of `error`; `missing_omitted` counts the entries
     /// left out (0 when nothing was cut).
-    fn json(&self, (cap, error_chars): (usize, usize)) -> Value {
+    fn json(&self, (cap, error_chars): (usize, usize), pruned: bool) -> Value {
         let mut omitted = 0;
         let (result, missing, error) = match &self.result {
             Outcome::Pass => ("pass", Value::Null, Value::Null),
+            Outcome::Audited => ("audited", Value::Null, Value::Null),
             Outcome::Merge => ("merge", Value::Null, Value::Null),
             Outcome::Error(m) => ("error", Value::Null, json!(one_line(m, error_chars))),
             Outcome::Missing(j) => {
@@ -350,7 +401,7 @@ impl Audited {
             "missing": missing,
             "missing_omitted": omitted,
             "error": error,
-            "pass_may_be_pruned": null,
+            "pass_may_be_pruned": pruned && self.missing(),
         })
     }
 }
@@ -364,9 +415,55 @@ struct Report {
     ancestor: bool,
     commits: Vec<Audited>,
     weakened: Vec<Weakened>,
+    prune: PruneState,
+    /// The audited lines written by this audit.
+    audited_written: usize,
+    /// Why they were not all written.
+    audit_note: Option<String>,
 }
 
+/// The causes of a missing pass and how to run the commit again; printed once,
+/// never cut.
+const CAUSES: &str = "vouch: a missing pass can have these causes: the commit landed without it; a check of its parent's config changed or was removed in the same landing (the gate judged it by the old tip's config); a tool upgrade changed `[versions]` or `[env]` (an upgrade before the first audit has no audited lines to protect the commits that landed before it); a prune dropped it. To check a commit again: git worktree add --detach <dir> <commit>; in <dir>: vouch run --against <commit>^; then repeat this command. A root commit has no parent: in <dir> run `vouch run --against <commit>` instead. `vouch status <commit> --against <commit>^` lists every missing check. For a root commit: `vouch status <commit> --against <commit>`.";
+
 impl Report {
+    /// The lines between the commit lines and the verdict, in order.
+    fn trailer(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let PruneState::Corrupt(why) = &self.prune {
+            out.push(one_line(
+                &format!("vouch: note: prune.json is corrupt: {why}"),
+                LINE_CHARS,
+            ));
+        }
+        if self.commits.iter().any(Audited::missing) {
+            match &self.prune {
+                PruneState::None => {}
+                PruneState::Known { ts, cutoff } => out.push(one_line(
+                    &format!(
+                        "vouch: a pass may have been pruned: vouch prune of {ts} dropped lines older than {cutoff}"
+                    ),
+                    LINE_CHARS,
+                )),
+                PruneState::Corrupt(_) => out.push(
+                    "vouch: a pass may have been pruned: no cutoff is known".to_string(),
+                ),
+            }
+            out.push(CAUSES.to_string());
+        }
+        if let Some(note) = &self.audit_note {
+            out.push(one_line(&format!("vouch: note: {note}"), LINE_CHARS));
+        }
+        out
+    }
+
+    fn audited_earlier(&self) -> usize {
+        self.commits
+            .iter()
+            .filter(|c| matches!(c.result, Outcome::Audited))
+            .count()
+    }
+
     fn unpassed(&self) -> usize {
         self.commits.iter().filter(|c| c.violation()).count()
     }
@@ -405,8 +502,9 @@ impl Report {
             format!("vouch status: pass: 0 commits in {range}")
         } else {
             format!(
-                "vouch status: pass: {} commits passed in {range} (0 audited earlier)",
-                self.commits.len()
+                "vouch status: pass: {} commits passed in {range} ({} audited earlier)",
+                self.commits.len(),
+                self.audited_earlier()
             )
         }
     }
@@ -415,7 +513,15 @@ impl Report {
         let base_line = format!("vouch: base: {} -> {}", shown(&self.base_name), self.base);
         let verdict = self.verdict();
         let mut lines: Vec<String> = Vec::new();
-        let mut room = OUTPUT_BYTES.saturating_sub(base_line.len() + 1 + verdict.len() + 1);
+        // Not-ancestor prints no commit: no notes about passes either.
+        let trailer = if self.ancestor {
+            self.trailer()
+        } else {
+            Vec::new()
+        };
+        let trailer_bytes: usize = trailer.iter().map(|l| l.len() + 1).sum();
+        let mut room =
+            OUTPUT_BYTES.saturating_sub(base_line.len() + 1 + verdict.len() + 1 + trailer_bytes);
         println!("{base_line}");
         if !self.ancestor {
             let line = one_line(
@@ -471,6 +577,9 @@ impl Report {
         if viol.len() > shown_v {
             println!("... {} more commits not passed", viol.len() - shown_v);
         }
+        for l in &trailer {
+            println!("{l}");
+        }
         println!("{verdict}");
     }
 
@@ -488,9 +597,10 @@ impl Report {
             "since": self.base,
             "ancestor": self.ancestor,
             "checks": null,
-            "audited_written": 0,
-            "audit_note": null,
+            "audited_written": self.audited_written,
+            "audit_note": self.audit_note.as_deref().map(|n| one_line(n, LINE_CHARS)),
         });
+        let pruned = self.prune.may_have_pruned();
         // Passes go first when the budget is short, then the last failures,
         // then the last entries of the changed-config list.
         let size = |v: &Value| v.to_string().len() + 1;
@@ -504,7 +614,7 @@ impl Report {
                     .commits
                     .iter()
                     .filter(|c| c.violation())
-                    .map(|c| size(&c.json(*cap)))
+                    .map(|c| size(&c.json(*cap, pruned)))
                     .sum();
                 failing <= room
             })
@@ -512,7 +622,7 @@ impl Report {
         let mut commits: Vec<(Value, bool)> = self
             .commits
             .iter()
-            .map(|c| (c.json(cap), c.violation()))
+            .map(|c| (c.json(cap, pruned), c.violation()))
             .collect();
         let mut weak: Vec<Value> = self
             .weakened
@@ -574,7 +684,8 @@ pub fn audit(repo: &Repo, rev: &str, base_name: &str, json_out: bool) -> Result<
     let root = &repo.root;
     let tip = resolve_commit(root, rev)?;
     let base = resolve_commit(root, base_name)?;
-    let loaded = Record::open(root)?.read()?;
+    let rec = Record::open(root)?;
+    let (loaded, prune) = rec.read_with_prune()?;
     let ancestor = is_ancestor(root, &base, &tip)?;
     let mut commits = Vec::new();
     let mut weakened = Vec::new();
@@ -608,6 +719,28 @@ pub fn audit(repo: &Repo, rev: &str, base_name: &str, json_out: bool) -> Result<
             commits.push(Audited { commit, result });
         }
     }
+    // The passes verified now are kept for the next audit. A record that
+    // cannot be written changes neither verdict nor exit code; an untrusted
+    // one is an error.
+    let mut audited_written = 0;
+    let mut audit_note = None;
+    let wt = crate::events::worktree_id(root);
+    // A shallow repository cannot show a commit's parents for sure, so no
+    // pass found in one is kept.
+    if ancestor && is_shallow(root)? {
+        audit_note = Some("audited lines not written: the repository is shallow".to_string());
+    } else {
+        for c in commits.iter().filter(|c| matches!(c.result, Outcome::Pass)) {
+            match rec.append_audited(&c.commit, &wt) {
+                Ok(()) => audited_written += 1,
+                Err(e) if is_untrusted(&e) => return Err(e),
+                Err(e) => {
+                    audit_note = Some(format!("audited lines not written: {e}"));
+                    break;
+                }
+            }
+        }
+    }
     let report = Report {
         rev: rev.to_string(),
         tip,
@@ -616,6 +749,9 @@ pub fn audit(repo: &Repo, rev: &str, base_name: &str, json_out: bool) -> Result<
         ancestor,
         commits,
         weakened,
+        prune,
+        audited_written,
+        audit_note,
     };
     if json_out {
         report.print_json();
