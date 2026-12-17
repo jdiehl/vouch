@@ -55,6 +55,10 @@ pub enum Command {
         /// Judge every commit of `<base>..<ref>` (the audit).
         #[arg(long, value_name = "BASE")]
         since: Option<String>,
+        /// Take the protected checks from this commit's vouch.toml, not from
+        /// the protected branch.
+        #[arg(long, value_name = "REF", conflicts_with = "since")]
+        against: Option<String>,
     },
     /// List the checks.
     List,
@@ -110,16 +114,24 @@ pub struct RunArgs {
     /// Limit the run to checks whose inputs match these paths.
     #[arg(long, num_args = 1.., value_name = "PATH")]
     pub files: Vec<PathBuf>,
+    /// Take the protected checks from this commit's vouch.toml, not from the
+    /// protected branch.
+    #[arg(long, value_name = "REF")]
+    pub against: Option<String>,
 }
 
 impl RunArgs {
     pub fn is_empty(&self) -> bool {
-        self.only.is_empty() && !self.all && self.files.is_empty()
+        self.only.is_empty() && !self.all && self.files.is_empty() && self.against.is_none()
     }
 }
 
 #[derive(Args, Debug)]
 pub struct PlanArgs {
+    /// Take the protected checks from this commit's vouch.toml, not from the
+    /// protected branch.
+    #[arg(long, value_name = "REF")]
+    pub against: Option<String>,
     /// Plan what the branch's changes select.
     #[arg(long)]
     pub branch: bool,
@@ -155,6 +167,16 @@ impl Command {
                     action: HooksCommand::Uninstall
                 }
         )
+    }
+
+    /// The ref `--against` names, for the commands that take it.
+    pub fn against(&self) -> Option<&str> {
+        match self {
+            Command::Run(a) => a.against.as_deref(),
+            Command::Plan(a) => a.against.as_deref(),
+            Command::Status { against, .. } => against.as_deref(),
+            _ => None,
+        }
     }
 
     pub fn name(&self) -> &'static str {

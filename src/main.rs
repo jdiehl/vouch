@@ -104,13 +104,13 @@ fn main() -> ExitCode {
                     return usage_error(
                         true,
                         c.name(),
-                        "--only, --all and --files cannot be combined with a subcommand",
+                        "--only, --all, --files and --against cannot be placed before a subcommand",
                     );
                 }
                 let _ = Cli::command()
                     .error(
                         ErrorKind::ArgumentConflict,
-                        "--only, --all and --files cannot be combined with a subcommand",
+                        "--only, --all, --files and --against cannot be placed before a subcommand",
                     )
                     .print();
                 return ExitCode::from(EXIT_USAGE);
@@ -127,14 +127,21 @@ fn main() -> ExitCode {
     if cli.config.is_some() && matches!(command, Command::Status { since: Some(_), .. }) {
         return fail("--config cannot be combined with --since: the audit reads the vouch.toml of each commit");
     }
-    let repo = match repo::resolve(
+    // With `--against` the work tree needs no vouch.toml of its own: the
+    // commit that is judged may be the one that removed it.
+    let optional_config = command.against().is_some() && cli.config.is_none();
+    let mut repo = match repo::resolve(
         cli.dir.as_deref(),
         cli.config.as_deref(),
-        command.needs_config(),
+        command.needs_config() && !optional_config,
     ) {
         Ok(r) => r,
         Err(msg) => return fail(&msg),
     };
+    if optional_config {
+        let file = repo.root.join("vouch.toml");
+        repo.config = file.is_file().then_some(file);
+    }
     match command {
         Command::Run(mut args) => {
             if !args.files.is_empty() {
@@ -221,8 +228,18 @@ fn main() -> ExitCode {
                 Err(msg) => fail(&msg),
             }
         }
-        Command::Status { git_ref, since } => {
-            match status::status(&repo, git_ref.as_deref(), since.as_deref(), cli.json) {
+        Command::Status {
+            git_ref,
+            since,
+            against,
+        } => {
+            match status::status(
+                &repo,
+                git_ref.as_deref(),
+                since.as_deref(),
+                against.as_deref(),
+                cli.json,
+            ) {
                 Ok(code) => code,
                 Err(msg) => fail(&msg),
             }

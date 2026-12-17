@@ -1205,7 +1205,7 @@ fn entry(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// The resolved definition as JSON: sorted keys, no whitespace.
-fn definition(check: &Check) -> String {
+pub(crate) fn definition(check: &Check) -> String {
     let mut m: BTreeMap<&str, serde_json::Value> = BTreeMap::new();
     m.insert("run", serde_json::json!(check.run));
     m.insert("inputs", serde_json::json!(check.inputs));

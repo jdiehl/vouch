@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::excerpt::{one_line, OUTPUT_BYTES};
 use crate::fingerprint::{is_computed_error, Fingerprinter, Memo, Source};
 use crate::hint::FAILED_TEXT;
-use crate::record::{self, Loaded, Record};
+use crate::record::{Loaded, Record};
 use crate::repo::{git, Repo};
 use crate::run::{self, Side};
 use std::path::Path;
@@ -91,14 +91,13 @@ fn export_commit(root: &Path, commit: &str) -> Result<tempfile::TempDir, String>
 }
 
 /// Judge `rev` against the union of its own `vouch.toml` and the protected
-/// branch's. Prints nothing.
-pub fn judge(repo: &Repo, rev: &str) -> Result<Judgement, String> {
+/// branch's (or of the commit `against` names). Prints nothing.
+pub fn judge(repo: &Repo, rev: &str, against: Option<&str>) -> Result<Judgement, String> {
     let root = &repo.root;
-    let branch = run::normalize_branch(root, &record::protected_branch(root)?, "vouch.branch")?;
-    let protected = run::load_protected(root, &branch)?;
+    let side = run::load_protected_side(root, against)?;
     let commit = resolve_commit(root, rev)?;
     let loaded = Record::open(root)?.read()?;
-    judge_with(root, &commit, &branch, protected, &loaded)
+    judge_with(root, &commit, &side.label, side.config, &loaded)
 }
 
 /// Like [`fingerprints`](run::fingerprints), but stops starting `computed`
@@ -339,14 +338,18 @@ pub fn status(
     repo: &Repo,
     git_ref: Option<&str>,
     since: Option<&str>,
+    against: Option<&str>,
     json: bool,
 ) -> Result<ExitCode, String> {
     let rev = git_ref.unwrap_or("HEAD");
     run::install_signal_handlers();
     if let Some(base) = since {
+        if against.is_some() {
+            return Err("--against cannot be combined with --since".to_string());
+        }
         return crate::audit::audit(repo, rev, base, json);
     }
-    let judged = judge(repo, rev);
+    let judged = judge(repo, rev, against);
     // The temporary export is gone by now: `judge` has returned.
     if run::SIGNALLED.load(Ordering::SeqCst) {
         eprintln!("vouch: interrupted");
@@ -417,11 +420,19 @@ pub fn status(
                 name_list(&names)
             )
         };
+        // With `--against` the protected entries carry their `@<short>`.
+        let shown = |m: &Missing| {
+            if against.is_some() {
+                m.key.clone()
+            } else {
+                m.name.clone()
+            }
+        };
         let width = j
             .missing
             .iter()
             .take(MISSING_LINES)
-            .map(|m| m.name.chars().count())
+            .map(|m| shown(m).chars().count())
             .max()
             .unwrap_or(0);
         let lines: Vec<String> = j
@@ -437,7 +448,7 @@ pub fn status(
                     &format!(
                         "{:<9} {:<width$} {}{reason}",
                         "missing",
-                        m.name,
+                        shown(m),
                         config_label(m.side)
                     ),
                     LINE_CHARS,
@@ -550,7 +561,7 @@ mod tests {
             .unwrap()
             .append(&Entry::new("t", &fp, "pass"))
             .unwrap();
-        assert!(judge(&repo, "HEAD").unwrap().passed());
+        assert!(judge(&repo, "HEAD", None).unwrap().passed());
         // The gate passes a record of its own: it lacks the pass.
         let j = judge_with(&repo.root, &commit, "main", None, &none).unwrap();
         assert_eq!(j.missing.len(), 1);

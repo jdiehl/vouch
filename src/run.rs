@@ -4,7 +4,7 @@ use crate::cli::RunArgs;
 use crate::config::{self, Check, Config};
 use crate::events::{self, Event};
 use crate::excerpt::Matchers;
-use crate::fingerprint::{Fingerprinter, Parts, Shared, Source};
+use crate::fingerprint::{definition, Fingerprinter, Parts, Shared, Source};
 use crate::hint;
 use crate::process::{self, Status};
 use crate::record::{self, Entry as RecordEntry, Loaded, Record, Standing};
@@ -180,6 +180,43 @@ pub(crate) fn load_protected(root: &Path, branch: &str) -> Result<Option<Config>
         _ => return Err(format!("cannot read branch {branch}")),
     }
     load_config_at(root, &full, branch)
+}
+
+/// The protected side of a command: its config and the name that follows
+/// `@` in the shown names of its entries.
+pub(crate) struct ProtectedSide {
+    pub(crate) label: String,
+    pub(crate) config: Option<Config>,
+}
+
+/// The protected side of `run`, `plan` and `status`: the config of the
+/// protected branch's tip, or with `against` the config of the commit it names
+/// (shown by its first 7 characters). A missing `vouch.toml` at either is
+/// no protected config; a broken one is an error.
+pub(crate) fn load_protected_side(
+    root: &Path,
+    against: Option<&str>,
+) -> Result<ProtectedSide, String> {
+    match against {
+        Some(rev) => {
+            let full = crate::refname::resolve_commit(root, rev)?;
+            let short = full[..full.len().min(7)].to_string();
+            let config = load_config_at(root, &full, &short)?;
+            Ok(ProtectedSide {
+                label: short,
+                config,
+            })
+        }
+        None => {
+            let raw = record::protected_branch(root)?;
+            let branch = normalize_branch(root, &raw, "vouch.branch")?;
+            let config = load_protected(root, &branch)?;
+            Ok(ProtectedSide {
+                label: branch,
+                config,
+            })
+        }
+    }
 }
 
 /// `show-ref --verify` also exits 1 for a loose ref file with garbage, an
@@ -376,6 +413,32 @@ pub(crate) fn build_items(
         }
     }
     (items, map)
+}
+
+/// A recorded pass is keyed by name and fingerprint, and neither `timeout` nor
+/// `require` is in the fingerprint. An entry whose name and definition equal
+/// those of an entry of `tip` therefore runs under the smaller timeout and
+/// with the tip's precondition too. The definition, not the fingerprint, is
+/// compared: the fingerprint also holds file contents and the shared sections,
+/// which can differ during a run and be equal on the commit the gate judges.
+fn tighten(items: &mut [Item], tip: &Config) {
+    for item in items.iter_mut() {
+        let Some(tc) = tip.check.get(&item.name) else {
+            continue;
+        };
+        if definition(tc) != definition(&item.check) {
+            continue;
+        }
+        if tc.timeout_dur < item.check.timeout_dur {
+            item.check.timeout_dur = tc.timeout_dur;
+            item.check.timeout = tc.timeout.clone();
+        }
+        if let Some(r) = &tc.require {
+            if !item.requires.contains(r) {
+                item.requires.push(r.clone());
+            }
+        }
+    }
 }
 
 /// Indices of the items that `covers` names, per covering item.
@@ -1146,23 +1209,42 @@ fn prepare(
     args: &RunArgs,
     changed: Option<&[(String, hint::Change)]>,
 ) -> Result<Prepared, String> {
-    let local = config::load_for(repo)?;
+    // Only `--against` starts without a work-tree config: the commit it names
+    // may be the one that removed it.
+    let local = match repo.config {
+        Some(_) => config::load_for(repo)?,
+        None => Config::default(),
+    };
     // The work tree listing and the protected tip's config are independent
     // git calls: read them side by side. Errors keep their old order.
-    let (protected_cfg, fpr) = std::thread::scope(|s| {
+    let (protected_cfg, tip_cfg, fpr) = std::thread::scope(|s| {
         let listing = s.spawn(|| Fingerprinter::new(&repo.root, Source::Worktree));
-        let protected_cfg = (|| {
-            let raw = record::protected_branch(&repo.root)?;
-            let branch = normalize_branch(&repo.root, &raw, "vouch.branch")?;
-            let protected = load_protected(&repo.root, &branch)?;
-            Ok::<_, String>((branch, protected))
-        })();
+        let protected_cfg = load_protected_side(&repo.root, args.against.as_deref());
+        // With `--against` the protected branch's tip still bounds what a
+        // recorded pass may have been run with.
+        let tip_cfg = args
+            .against
+            .as_ref()
+            .map(|_| load_protected_side(&repo.root, None));
         let fpr = listing
             .join()
             .unwrap_or_else(|_| Err("git worker failed".into()));
-        (protected_cfg, fpr)
+        (protected_cfg, tip_cfg, fpr)
     });
-    let (branch, protected) = protected_cfg?;
+    let ProtectedSide {
+        label: branch,
+        config: protected,
+    } = protected_cfg?;
+    if repo.config.is_none() && protected.is_none() {
+        return Err(format!(
+            "no vouch.toml in {} or on {branch}",
+            repo.root.display()
+        ));
+    }
+    let tip = match tip_cfg {
+        Some(t) => t?.config,
+        None => None,
+    };
     let mut fpr = fpr?;
 
     let local_shared = fpr.shared(&local)?;
@@ -1172,13 +1254,21 @@ fn prepare(
         (Some(c), Some(s)) => Some(fingerprints(&mut fpr, c, s)),
         _ => None,
     };
-    let (items, map) = build_items(
+    let (mut items, map) = build_items(
         &local,
         protected.as_ref(),
         &branch,
         &local_fps,
         protected_fps.as_ref(),
     );
+    let tightening = if args.against.is_some() {
+        tip.as_ref()
+    } else {
+        protected.as_ref()
+    };
+    if let Some(t) = tightening {
+        tighten(&mut items, t);
+    }
     let covers = covers_of(&items, &map);
 
     let record = Record::open(&repo.root)?;
@@ -1338,7 +1428,12 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
                 Side::Local => Some(&local_shared),
                 Side::Protected => protected_shared.as_ref(),
             };
-            if let (true, true, Some(shared)) = (sel.selected[i], item.fp.is_ok(), shared) {
+            // Under `--against` the shown names of protected entries carry
+            // the commit, and a hint per commit would pile up.
+            let hinted = args.against.is_none() || item.side == Side::Local;
+            if let (true, true, true, Some(shared)) =
+                (sel.selected[i], item.fp.is_ok(), hinted, shared)
+            {
                 parts[i] = fpr.parts(shared, &item.check).ok();
             }
         }

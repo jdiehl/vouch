@@ -156,7 +156,11 @@ pub fn plan(repo: &Repo, args: &PlanArgs, json: bool) -> Result<ExitCode, String
     } else {
         None
     };
-    let mut p = prepare(repo, &RunArgs::default(), changes.as_deref())?;
+    let run_args = RunArgs {
+        against: args.against.clone(),
+        ..RunArgs::default()
+    };
+    let mut p = prepare(repo, &run_args, changes.as_deref())?;
     let mut rows: Vec<Row> = Vec::new();
     for i in 0..p.items.len() {
         if p.items[i].check.run.is_none() {
