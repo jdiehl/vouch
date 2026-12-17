@@ -286,7 +286,7 @@ fn pre_commit_passes_a_direct_path_commit_whose_checks_passed() {
 }
 
 #[test]
-fn pre_commit_refuses_staged_content_that_differs_from_the_work_tree() {
+fn pre_commit_judges_the_staged_content_not_the_work_tree() {
     let t = setup();
     let d = t.path();
     write(d, "docs/d.md", "two");
@@ -294,11 +294,12 @@ fn pre_commit_refuses_staged_content_that_differs_from_the_work_tree() {
     write(d, "docs/d.md", "three");
     let o = git_try(d, &["commit", "-q", "-m", "x"]);
     assert!(!o.status.success());
-    assert!(err(&o).contains("differ in the inputs of t"), "{}", err(&o));
+    assert!(err(&o).contains("no pass for t"), "{}", err(&o));
+    assert!(err(&o).contains("vouch run --staged"), "{}", err(&o));
 }
 
 #[test]
-fn pre_commit_refuses_an_untracked_input_file() {
+fn pre_commit_refuses_a_pass_that_counted_an_untracked_input_file() {
     let t = setup();
     let d = t.path();
     write(d, "docs/d.md", "two");
@@ -306,7 +307,7 @@ fn pre_commit_refuses_an_untracked_input_file() {
     assert_eq!(code(&vouch(d, &["run"])), 0);
     let o = git_try(d, &["commit", "-q", "-am", "x"]);
     assert!(!o.status.success());
-    assert!(err(&o).contains("differ in the inputs of t"), "{}", err(&o));
+    assert!(err(&o).contains("no pass for t"), "{}", err(&o));
 }
 
 #[test]
@@ -567,7 +568,10 @@ fn install_is_idempotent_and_sets_the_branch_and_the_record_dir() {
     assert!(out(&o).contains("first merge needs one full `vouch run`"));
     let first = std::fs::read_to_string(d.join(".git/hooks/pre-commit")).unwrap();
     assert!(
-        first.starts_with("#!/bin/sh\n# vouch-managed\nexec '"),
+        first.starts_with(&format!(
+            "#!/bin/sh\n# vouch-managed {}\nexec '",
+            env!("CARGO_PKG_VERSION")
+        )),
         "{first}"
     );
     assert!(first.ends_with("' hook pre-commit \"$@\"\n"), "{first}");

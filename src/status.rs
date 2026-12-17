@@ -167,7 +167,7 @@ pub fn judge_with_local(
 }
 
 /// The staged `vouch.toml` (of the hook's index); `None` when it is not staged.
-fn load_config_index(root: &Path) -> Result<Option<Config>, String> {
+pub(crate) fn load_config_index(root: &Path) -> Result<Option<Config>, String> {
     let o = git_out(root, &["ls-files", "-s", "-z", "--", "vouch.toml"])?;
     if !o.status.success() {
         return Err("cannot read the index".to_string());
@@ -186,24 +186,37 @@ fn load_config_index(root: &Path) -> Result<Option<Config>, String> {
         .map_err(|m| format!("staged vouch.toml: {m}"))
 }
 
-/// What the `pre-commit` gate needs to know about the staged content.
-pub struct IndexJudgement {
-    pub judgement: Judgement,
-    /// Entries whose fingerprint of the work tree differs from the one of the
-    /// index: a tracked input changed, deleted or unstaged, or an untracked
-    /// input exists.
-    pub differing: Vec<String>,
+/// `vouch.toml` of the tree `tree`, read in `dir` (an export that holds it),
+/// so the config and the listing of one run come from the same tree.
+pub(crate) fn load_config_tree(dir: &Path, tree: &str) -> Result<Option<Config>, String> {
+    let o = git_out(dir, &["ls-tree", "-z", tree, "--", "vouch.toml"])?;
+    if !o.status.success() {
+        return Err("cannot read the index".to_string());
+    }
+    if o.stdout.is_empty() {
+        return Ok(None);
+    }
+    let spec = format!("{tree}:vouch.toml");
+    let o = git_out(dir, &["cat-file", "blob", &spec])?;
+    if !o.status.success() {
+        return Err("cannot read the staged vouch.toml".to_string());
+    }
+    let text = String::from_utf8(o.stdout)
+        .map_err(|_| "staged vouch.toml: not valid UTF-8".to_string())?;
+    Config::parse(&text)
+        .map(Some)
+        .map_err(|m| format!("staged vouch.toml: {m}"))
 }
 
 /// Judge the index (`GIT_INDEX_FILE` of the hook, through the hook
-/// environment) the way [`judge_with`] judges a commit, and compare it with
-/// the work tree.
+/// environment) the way [`judge_with`] judges a commit. The work tree plays no
+/// part.
 pub fn judge_index(
     root: &Path,
     branch: &str,
     protected: Option<Config>,
     loaded: &Loaded,
-) -> Result<IndexJudgement, String> {
+) -> Result<Judgement, String> {
     let local = load_config_index(root)?;
     if local.is_none() && protected.is_none() {
         return Err(format!("no vouch.toml staged or on {branch}"));
@@ -219,51 +232,14 @@ pub fn judge_index(
     if let Some(e) = &export {
         idx = idx.with_export(e.path());
     }
-    let mut wt = Fingerprinter::new(root, Source::Worktree)?;
-    let mut differing = Vec::new();
-    let mut compare = |cfg: &Config, name_suffix: &str| -> Result<(), String> {
-        let interrupted = || -> Result<(), String> {
-            if run::SIGNALLED.load(Ordering::SeqCst) {
-                Err("interrupted".to_string())
-            } else {
-                Ok(())
-            }
-        };
-        interrupted()?;
-        let si = idx.shared(cfg)?;
-        interrupted()?;
-        let sw = wt.shared(cfg)?;
-        for (n, c) in &cfg.check {
-            if c.run.is_none() {
-                continue;
-            }
-            interrupted()?;
-            let (staged, work) = (idx.check(&si, c), wt.check(&sw, c));
-            // A failing `computed` command of the index is its own reason
-            // (the entry is missing with it), not a difference.
-            let computed_failed = staged.as_ref().is_err_and(|e| is_computed_error(e));
-            if staged != work && !computed_failed {
-                differing.push(format!("{n}{name_suffix}"));
-            }
-        }
-        Ok(())
-    };
-    compare(&local, "")?;
-    if let Some(p) = &protected {
-        compare(p, &format!("@{branch}"))?;
-    }
-    let judgement = judge_source(
+    judge_source(
         &mut idx,
         "index".to_string(),
         &local,
         protected,
         branch,
         loaded,
-    )?;
-    Ok(IndexJudgement {
-        judgement,
-        differing,
-    })
+    )
 }
 
 /// The judging shared by commits and the index: fingerprints from `fpr`,
@@ -343,11 +319,13 @@ pub fn status(
 ) -> Result<ExitCode, String> {
     let rev = git_ref.unwrap_or("HEAD");
     run::install_signal_handlers();
+    let gate = crate::hooks::gate_state(&repo.root);
+    gate.warn();
     if let Some(base) = since {
         if against.is_some() {
             return Err("--against cannot be combined with --since".to_string());
         }
-        return crate::audit::audit(repo, rev, base, json);
+        return crate::audit::audit(repo, rev, base, json, gate);
     }
     let judged = judge(repo, rev, against);
     // The temporary export is gone by now: `judge` has returned.
@@ -379,7 +357,7 @@ pub fn status(
                 })
             })
             .collect();
-        // `gate` and `gate_reason` are not determined yet: `null`.
+        let (gate_word, gate_reason) = gate.json();
         let mut obj = serde_json::json!({
             "version": 1,
             "command": "status",
@@ -387,8 +365,8 @@ pub fn status(
             "commit": j.commit,
             "verdict": if j.passed() { "pass" } else { "fail" },
             "exit": code,
-            "gate": null,
-            "gate_reason": null,
+            "gate": gate_word,
+            "gate_reason": gate_reason,
             "since": null,
             "ancestor": null,
             "commits": null,

@@ -397,3 +397,353 @@ fn ac10_an_untrusted_record_is_refused_by_the_commands_and_the_gate() {
         assert_ne!(main_at(d), c);
     }
 }
+
+#[test]
+// Requirement: AC-16
+// Requirement: RF-AUD-5
+fn ac16_a_gate_that_is_off_warns_and_says_why_in_status_and_run() {
+    let status = |d: &Path| {
+        let text = vouch(d, &["status"]);
+        let json = vouch(d, &["status", "--json"]);
+        assert_eq!(code(&text), code(&json));
+        let v: serde_json::Value = serde_json::from_str(out(&json).trim()).unwrap();
+        (code(&text), err(&text), v)
+    };
+    // Hooks never installed.
+    let t = bare_start();
+    let d = t.path();
+    assert_eq!(code(&vouch(d, &["run"])), 0);
+    let (exit, e, v) = status(d);
+    assert_eq!(exit, 0, "{e}");
+    assert!(
+        e.starts_with("vouch: warning: gate off: reference-transaction hook missing\n"),
+        "{e}"
+    );
+    assert_eq!(
+        (v["gate"].as_str(), v["gate_reason"].as_str()),
+        (Some("off"), Some("reference-transaction hook missing"))
+    );
+    // `run` is quiet without `vouch.branch` but has the fields.
+    let o = vouch(d, &["run", "--json"]);
+    assert!(!err(&o).contains("gate off"), "{}", err(&o));
+    let r: serde_json::Value = serde_json::from_str(out(&o).trim()).unwrap();
+    assert_eq!(r["gate"], "off");
+    // One hook deleted, then one foreign; `run` warns once `vouch.branch` is set.
+    let t = setup();
+    let d = t.path();
+    assert_eq!(code(&vouch(d, &["run"])), 0);
+    let pre = d.join(".git/hooks/pre-commit");
+    std::fs::remove_file(&pre).unwrap();
+    let (exit, e, v) = status(d);
+    assert_eq!(exit, 0, "{e}");
+    assert!(
+        e.starts_with("vouch: warning: gate off: pre-commit hook missing\n"),
+        "{e}"
+    );
+    assert_eq!(v["gate_reason"], "pre-commit hook missing");
+    std::fs::write(&pre, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&pre, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (_, e, v) = status(d);
+    assert!(
+        e.starts_with("vouch: warning: gate off: pre-commit hook foreign\n"),
+        "{e}"
+    );
+    assert_eq!(v["gate_reason"], "pre-commit hook foreign");
+    let o = vouch(d, &["run"]);
+    assert!(
+        err(&o).starts_with("vouch: warning: gate off: pre-commit hook foreign\n"),
+        "{}",
+        err(&o)
+    );
+    // A hook with the bare marker, unedited, is older: the gate stays on.
+    let t = setup();
+    let d = t.path();
+    assert_eq!(code(&vouch(d, &["run"])), 0);
+    let pre = d.join(".git/hooks/pre-commit");
+    let text = std::fs::read_to_string(&pre).unwrap();
+    let bare = text.replace(
+        &format!("# vouch-managed {}", env!("CARGO_PKG_VERSION")),
+        "# vouch-managed",
+    );
+    std::fs::write(&pre, &bare).unwrap();
+    let (_, e, v) = status(d);
+    assert_eq!(v["gate"], "on", "{e}");
+    assert!(
+        e.contains(
+            "vouch: note: pre-commit hook is from vouch (unversioned); run vouch hooks install"
+        ),
+        "{e}"
+    );
+    assert_eq!(code(&vouch(d, &["hooks", "status"])), 1);
+    // The same hook with an added line is edited.
+    std::fs::write(&pre, format!("{bare}exit 0\n")).unwrap();
+    let (_, _, v) = status(d);
+    assert_eq!(v["gate_reason"], "pre-commit hook edited");
+}
+
+const STAGED_CFG: &str = "[gate]\ndirect_paths = [\"docs/**\"]\n\
+[check.t]\nrun = \"test ! -e docs/untracked.md && grep -q ok docs/d.md\"\n\
+inputs = [\"docs/**\"]\n";
+
+#[test]
+// Requirement: AC-19
+// Requirement: AC-26
+fn ac19_run_staged_judges_and_runs_the_index_and_leaves_the_tree_alone() {
+    let t = gated(STAGED_CFG, &[("docs/d.md", "ok")]);
+    let d = t.path();
+    // A fault only in the staged content fails; the work tree is fine.
+    write(d, "docs/d.md", "bad");
+    git(d, &["add", "docs/d.md"]);
+    write(d, "docs/d.md", "ok");
+    let o = vouch(d, &["run", "--staged"]);
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+    // A fault only in the work tree (and an untracked file) does not.
+    write(d, "docs/d.md", "ok two");
+    git(d, &["add", "docs/d.md"]);
+    write(d, "docs/d.md", "bad");
+    write(d, "docs/untracked.md", "x");
+    let index = std::fs::read(d.join(".git/index")).unwrap();
+    let objects = git(d, &["count-objects", "-v"]);
+    let o = vouch(d, &["run", "--staged"]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert_eq!(std::fs::read(d.join(".git/index")).unwrap(), index);
+    assert_eq!(git(d, &["count-objects", "-v"]), objects);
+    assert_eq!(std::fs::read_to_string(d.join("docs/d.md")).unwrap(), "bad");
+    assert!(d.join("docs/untracked.md").exists());
+    // The commit goes through on the staged pass alone.
+    let o = git_try(d, &["commit", "-q", "-m", "docs"]);
+    assert!(o.status.success(), "{}", err(&o));
+}
+
+#[test]
+// Requirement: AC-20
+fn ac20_the_new_pre_commit_judges_the_index_and_names_run_staged() {
+    let t = gated(STAGED_CFG, &[("docs/d.md", "ok"), ("src/a.txt", "one")]);
+    let d = t.path();
+    assert_eq!(code(&vouch(d, &["run"])), 0);
+    let record = d.join(".git/vouch/record.jsonl");
+    let before = std::fs::read(&record).ok();
+    assert!(before.as_ref().is_some_and(|b| !b.is_empty()));
+    write(d, "src/a.txt", "two");
+    let o = git_try(d, &["commit", "-q", "-am", "x"]);
+    assert!(!o.status.success());
+    assert!(
+        err(&o).contains("src/a.txt is not in [gate] direct_paths"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(std::fs::read(&record).ok(), before);
+    git(d, &["checkout", "-q", "--", "."]);
+    write(d, "docs/d.md", "ok again");
+    let o = git_try(d, &["commit", "-q", "-am", "x"]);
+    assert!(!o.status.success());
+    assert!(err(&o).contains("vouch run --staged"), "{}", err(&o));
+    assert_eq!(std::fs::read(&record).ok(), before);
+    git(d, &["add", "docs/d.md"]);
+    assert_eq!(code(&vouch(d, &["run", "--staged"])), 0);
+    let o = git_try(d, &["commit", "-q", "-m", "x"]);
+    assert!(o.status.success(), "{}", err(&o));
+}
+
+#[test]
+// Requirement: AC-20
+fn ac20_fingerprints_of_run_staged_equal_what_pre_commit_computes() {
+    let cfg = format!("{STAGED_CFG}\n[versions]\nv = \"cat ver.txt\"\n[env]\nVOUCH_E = true\n");
+    let t = gated(&cfg, &[("docs/d.md", "ok")]);
+    let d = t.path();
+    write(d, "ver.txt", "1");
+    write(d, "docs/d.md", "ok too");
+    git(d, &["add", "docs/d.md"]);
+    let o = vouch_with_env(d, &["run", "--staged"], &[("VOUCH_E", "1")]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let o = git_cmd(d)
+        .env("VOUCH_E", "1")
+        .args(["commit", "-q", "-m", "x"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    // A check that rewrites its own input in the export has no pass.
+    let t = gated(
+        "[gate]\ndirect_paths = [\"docs/**\"]\n[check.t]\nrun = \"echo x >> docs/d.md\"\n\
+         inputs = [\"docs/**\"]\n",
+        &[("docs/d.md", "ok")],
+    );
+    let d = t.path();
+    write(d, "docs/d.md", "ok two");
+    git(d, &["add", "docs/d.md"]);
+    vouch(d, &["run", "--staged"]);
+    assert_eq!(
+        std::fs::read_to_string(d.join("docs/d.md")).unwrap(),
+        "ok two"
+    );
+    let o = git_try(d, &["commit", "-q", "-m", "x"]);
+    assert!(!o.status.success(), "a discarded run left a pass");
+}
+
+#[test]
+// Requirement: AC-20
+fn ac20_run_staged_refuses_config_and_git_names_in_env() {
+    let t = gated(STAGED_CFG, &[("docs/d.md", "ok")]);
+    let d = t.path();
+    let o = vouch(d, &["--config", "vouch.toml", "run", "--staged"]);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    let cfg = format!("[env]\nGIT_X = true\n{STAGED_CFG}");
+    write(d, "vouch.toml", &cfg);
+    git(d, &["add", "vouch.toml"]);
+    let o = vouch(d, &["run", "--staged"]);
+    assert_eq!(code(&o), 2, "{}", err(&o));
+    assert!(
+        err(&o).contains("[env] GIT_X of t begins with GIT_"),
+        "{}",
+        err(&o)
+    );
+    // The work tree run, status and the gate accept the name.
+    assert_eq!(code(&vouch(d, &["run"])), 0);
+    assert_eq!(code(&vouch(d, &["status"])), 0);
+}
+
+#[test]
+// Requirement: AC-20
+fn ac20_a_commit_is_accepted_with_a_git_name_in_env() {
+    let cfg = format!("[env]\nGIT_X = true\n{STAGED_CFG}");
+    let t = gated(&cfg, &[("docs/d.md", "ok")]);
+    let d = t.path();
+    write(d, "docs/d.md", "ok again");
+    git(d, &["add", "docs/d.md"]);
+    // pre-commit and reference-transaction compare the values only.
+    let o = vouch_with_env(d, &["run"], &[("GIT_X", "1")]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    // Another value is another fingerprint: no pass.
+    let o = git_cmd(d)
+        .env("GIT_X", "2")
+        .args(["commit", "-q", "-m", "x"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let o = git_cmd(d)
+        .env("GIT_X", "1")
+        .args(["commit", "-q", "-m", "x"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+}
+
+fn vouch_with_env(d: &Path, args: &[&str], env: &[(&str, &str)]) -> std::process::Output {
+    let mut c = std::process::Command::new(assert_cmd::cargo::cargo_bin("vouch"));
+    c.args(args).arg("--dir").arg(d);
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    c.output().unwrap()
+}
+
+#[test]
+// Requirement: AC-20
+fn ac20_run_staged_removes_git_variables_from_the_checks_and_require() {
+    let aux = tempfile::tempdir().unwrap();
+    let cfg = "[gate]\ndirect_paths = [\"docs/**\"]\n\
+[check.t]\nrun = \"! env | grep -q '^GIT_'\"\nrequire = \"! env | grep -q '^GIT_'\"\n\
+inputs = [\"docs/**\"]\n";
+    let t = gated(cfg, &[("docs/d.md", "ok")]);
+    let d = t.path();
+    write(d, "docs/d.md", "ok again");
+    git(d, &["add", "docs/d.md"]);
+    let o = vouch_with_env(
+        d,
+        &["run", "--staged"],
+        &[
+            ("GIT_FOO", "x"),
+            ("GIT_OBJECT_DIRECTORY", aux.path().to_str().unwrap()),
+        ],
+    );
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+}
+
+#[test]
+// Requirement: AC-19
+fn ac19_the_readme_example_goes_through_with_all_inputs() {
+    let cfg = "[gate]\ndirect_paths = [\"docs/**\"]\n\
+[check.docs]\nrun = \"test -s docs/plan.md\"\ninputs = [\"**\"]\n";
+    let t = gated(cfg, &[("docs/plan.md", "one"), ("README.md", "r")]);
+    let d = t.path();
+    write(d, "README.md", "changed, not staged");
+    write(d, "docs/plan.md", "two");
+    git(d, &["add", "docs/plan.md"]);
+    let o = vouch(d, &["run", "--staged"]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let o = git_try(d, &["commit", "-q", "-m", "plan"]);
+    assert!(o.status.success(), "{}", err(&o));
+    // The same with an untracked file.
+    write(d, "docs/plan.md", "three");
+    git(d, &["add", "docs/plan.md"]);
+    write(d, "scratch.txt", "untracked");
+    let o = vouch(d, &["run", "--staged"]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let o = git_try(d, &["commit", "-q", "-m", "plan 3"]);
+    assert!(o.status.success(), "{}", err(&o));
+}
+
+#[test]
+// Requirement: AC-26
+fn ac26_run_staged_hashes_with_a_clean_filter_that_reads_the_git_directory() {
+    let aux = tempfile::tempdir().unwrap();
+    let a = aux.path();
+    std::fs::write(
+        a.join("smudge.sh"),
+        "#!/bin/sh\nk=$(cat \"$(git rev-parse --git-dir)/key\") || exit 1\nsed \"s/@@/$k/g\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        a.join("clean.sh"),
+        "#!/bin/sh\nk=$(cat \"$(git rev-parse --git-dir)/key\") || exit 1\nsed \"s/$k/@@/g\"\n",
+    )
+    .unwrap();
+    for s in ["smudge.sh", "clean.sh"] {
+        std::fs::set_permissions(a.join(s), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cfg = "[gate]\ndirect_paths = [\"docs/**\"]\n\
+[check.t]\nrun = \"grep -q KEYVALUE s.dat\"\ninputs = [\"**\"]\n";
+    let t = gated(cfg, &[("docs/d.md", "ok")]);
+    let d = t.path();
+    std::fs::write(d.join(".git/key"), "KEYVALUE").unwrap();
+    git(
+        d,
+        &[
+            "config",
+            "filter.k.smudge",
+            a.join("smudge.sh").to_str().unwrap(),
+        ],
+    );
+    git(
+        d,
+        &[
+            "config",
+            "filter.k.clean",
+            a.join("clean.sh").to_str().unwrap(),
+        ],
+    );
+    git(d, &["config", "filter.k.required", "true"]);
+    write(d, ".gitattributes", "*.dat filter=k\n");
+    write(d, "s.dat", "KEYVALUE secret\n");
+    git(d, &["add", ".gitattributes", "s.dat"]);
+    let o = vouch(d, &["run", "--staged"]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+}
+
+#[test]
+// Requirement: AC-30
+fn ac30_a_fail_from_an_export_ends_the_pass_for_the_same_content() {
+    let aux = tempfile::tempdir().unwrap();
+    let flag = aux.path().join("flag");
+    let cfg = format!(
+        "[check.t]\nrun = \"test ! -e {}\"\ninputs = [\"docs/**\"]\n",
+        flag.display()
+    );
+    let t = gated(&cfg, &[("docs/d.md", "ok")]);
+    let d = t.path();
+    assert_eq!(code(&vouch(d, &["run"])), 0);
+    std::fs::write(&flag, "x").unwrap();
+    assert_eq!(code(&vouch(d, &["run", "--staged", "--only", "t"])), 1);
+    // The tree has the same content, and the pass is gone: the check reruns.
+    assert_eq!(code(&vouch(d, &["run"])), 1);
+}

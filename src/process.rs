@@ -201,19 +201,25 @@ impl Drop for GroupGuard {
 /// written to `log` (the caller's environment, minus git's redirections).
 /// Returns how it ended and whether `stop` made it end: once `stop` is true
 /// the group gets SIGTERM, SIGKILL after [`KILL_GRACE`]. The group is dead
-/// when this returns, also when the caller unwinds.
+/// when this returns, also when the caller unwinds. In an export
+/// (`in_export`) every variable that begins with `GIT_` is removed.
 pub fn run_logged(
     script: &str,
     cwd: &Path,
     log: std::fs::File,
     timeout: Duration,
     stop: &AtomicBool,
+    in_export: bool,
 ) -> Result<(Status, bool), String> {
     let log2 = log
         .try_clone()
         .map_err(|e| format!("cannot use the log file: {e}"))?;
     let mut cmd = Command::new("sh");
-    clear_git_env(&mut cmd);
+    if in_export {
+        clear_all_git_env(&mut cmd);
+    } else {
+        clear_git_env(&mut cmd);
+    }
     cmd.arg("-c")
         .arg(script)
         .current_dir(cwd)

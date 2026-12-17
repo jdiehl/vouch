@@ -4,6 +4,7 @@ use crate::cli::RunArgs;
 use crate::config::{self, Check, Config};
 use crate::events::{self, Event};
 use crate::excerpt::Matchers;
+use crate::export;
 use crate::fingerprint::{definition, Fingerprinter, Parts, Shared, Source};
 use crate::hint;
 use crate::process::{self, Status};
@@ -765,7 +766,9 @@ impl Done {
 }
 
 struct Ctx<'a> {
+    /// Where the checks run: the work tree, or the export of the index.
     root: &'a Path,
+    in_export: bool,
     items: &'a [Item],
     cfgs: [Option<&'a Config>; 2],
     fp: Mutex<FpState>,
@@ -931,7 +934,16 @@ fn run_item(ctx: &Ctx, idx: usize, stop: &AtomicBool) -> Done {
         let ran = log
             .try_clone()
             .map_err(|e| format!("cannot use the log file: {e}"))
-            .and_then(|l| process::run_logged(&cmd, ctx.root, l, item.check.timeout_dur, stop));
+            .and_then(|l| {
+                process::run_logged(
+                    &cmd,
+                    ctx.root,
+                    l,
+                    item.check.timeout_dur,
+                    stop,
+                    ctx.in_export,
+                )
+            });
         let (status, stopped) = match ran {
             Ok(r) => r,
             Err(e) => {
@@ -1216,6 +1228,8 @@ struct Prepared {
     record: Record,
     loaded: Loaded,
     sel: Selection,
+    /// `run --staged`: the export of the index the checks run in.
+    export: Option<export::Export>,
 }
 
 /// `changed` (else `args.files`) limits a smart selection to the entries
@@ -1227,14 +1241,39 @@ fn prepare(
 ) -> Result<Prepared, String> {
     // Only `--against` starts without a work-tree config: the commit it names
     // may be the one that removed it.
-    let local = match repo.config {
-        Some(_) => config::load_for(repo)?,
-        None => Config::default(),
+    // With `--staged` the local config is the staged `vouch.toml` and the
+    // checks run in an export of the index.
+    // The export is built first: the config and the listing both come from
+    // its tree, so a `git add` during startup cannot mix two states.
+    let export = if args.staged {
+        Some(export::index(&repo.root)?)
+    } else {
+        None
+    };
+    let (local, no_local) = if let Some(e) = &export {
+        let staged = crate::status::load_config_tree(e.path(), e.tree_id())?;
+        let none = staged.is_none();
+        (staged.unwrap_or_default(), none)
+    } else {
+        match repo.config {
+            Some(_) => (config::load_for(repo)?, false),
+            None => (Config::default(), true),
+        }
     };
     // The work tree listing and the protected tip's config are independent
     // git calls: read them side by side. Errors keep their old order.
     let (protected_cfg, tip_cfg, fpr) = std::thread::scope(|s| {
-        let listing = s.spawn(|| Fingerprinter::new(&repo.root, Source::Worktree));
+        let listing = s.spawn(|| match &export {
+            Some(e) => Fingerprinter::new(
+                e.path(),
+                Source::Commit {
+                    rev: e.tree_id().to_string(),
+                    export_dir: e.path().to_path_buf(),
+                },
+            )
+            .map(|f| f.with_export(e.path()).with_versions_dir(&repo.root)),
+            None => Fingerprinter::new(&repo.root, Source::Worktree),
+        });
         let protected_cfg = load_protected_side(&repo.root, args.against.as_deref());
         // With `--against` the protected branch's tip still bounds what a
         // recorded pass may have been run with.
@@ -1251,11 +1290,12 @@ fn prepare(
         label: branch,
         config: protected,
     } = protected_cfg?;
-    if repo.config.is_none() && protected.is_none() {
-        return Err(format!(
-            "no vouch.toml in {} or on {branch}",
-            repo.root.display()
-        ));
+    if no_local && protected.is_none() {
+        return Err(if args.staged {
+            format!("no vouch.toml staged or on {branch}")
+        } else {
+            format!("no vouch.toml in {} or on {branch}", repo.root.display())
+        });
     }
     let tip = match tip_cfg {
         Some(t) => t?.config,
@@ -1299,20 +1339,23 @@ fn prepare(
         None if !files.is_empty() => Some(&files[..]),
         None => None,
     };
-    let config_path = repo
-        .config
-        .as_ref()
-        .and_then(|c| {
-            let canon = repo
-                .root
-                .canonicalize()
-                .unwrap_or_else(|_| repo.root.clone());
-            c.strip_prefix(&repo.root)
-                .or_else(|_| c.strip_prefix(&canon))
-                .ok()
-                .or(Some(c.as_path()))
-        })
-        .map(|c| c.to_string_lossy().replace('\\', "/"));
+    let config_path = if args.staged {
+        (!no_local).then(|| "vouch.toml".to_string())
+    } else {
+        repo.config
+            .as_ref()
+            .and_then(|c| {
+                let canon = repo
+                    .root
+                    .canonicalize()
+                    .unwrap_or_else(|_| repo.root.clone());
+                c.strip_prefix(&repo.root)
+                    .or_else(|_| c.strip_prefix(&canon))
+                    .ok()
+                    .or(Some(c.as_path()))
+            })
+            .map(|c| c.to_string_lossy().replace('\\', "/"))
+    };
     let touch = match changes {
         Some(c) => Some(touches(
             &items,
@@ -1337,16 +1380,23 @@ fn prepare(
         record,
         loaded,
         sel,
+        export,
     })
 }
 
 pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, String> {
     let started = Instant::now();
     install_signal_handlers();
+    // The fields are always filled; the text shows only where hooks were
+    // installed once, so a plain runner stays quiet.
+    let gate = crate::hooks::gate_state(&repo.root);
+    if crate::hooks::vouch_branch_set(&repo.root) {
+        gate.warn();
+    }
     let Prepared {
         local,
         protected,
-        mut fpr,
+        fpr,
         local_shared,
         protected_shared,
         items,
@@ -1355,10 +1405,32 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
         record,
         loaded: _,
         sel,
+        export,
     } = prepare(repo, args, None)?;
     let matchers = Matchers::new(&local.run.fail_patterns, &local.run.warn_patterns)?;
     let n_selected = sel.selected.iter().filter(|s| **s).count();
     let n_cached = sel.cached.iter().filter(|c| **c).count();
+
+    // The export removes every `GIT_*` variable, so a check would not see the
+    // value its pass is recorded for.
+    if export.is_some() {
+        for (i, item) in items.iter().enumerate() {
+            let cfg = match item.side {
+                Side::Local => Some(&local),
+                Side::Protected => protected.as_ref(),
+            };
+            let bad = cfg
+                .filter(|_| sel.selected[i])
+                .and_then(|c| c.env.keys().filter(|k| k.starts_with("GIT_")).min());
+            if let Some(name) = bad {
+                return Err(format!("[env] {name} of {} begins with GIT_", item.key));
+            }
+        }
+    }
+    // Where the checks run: the export of the index, else the work tree.
+    let run_root: PathBuf = export
+        .as_ref()
+        .map_or_else(|| repo.root.clone(), |e| e.path().to_path_buf());
 
     // Preconditions of every entry that will run, in declaration order.
     for (i, item) in items.iter().enumerate() {
@@ -1366,15 +1438,24 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             continue;
         }
         for cmd in &item.requires {
-            let ok = matches!(
-                process::run_sh(cmd, &repo.root, REQUIRE_TIMEOUT, true),
-                Ok(o) if o.status == Status::Exit(0)
-            );
+            let ran = if export.is_some() {
+                process::run_sh_export(cmd, &run_root, REQUIRE_TIMEOUT)
+            } else {
+                process::run_sh(cmd, &run_root, REQUIRE_TIMEOUT, true)
+            };
+            let ok = matches!(ran, Ok(o) if o.status == Status::Exit(0));
             if SIGNALLED.load(Ordering::SeqCst) {
                 eprintln!("vouch: interrupted");
                 if opts.json {
-                    let v =
-                        output::json(None, "fail", 1, started.elapsed().as_secs_f64(), &[], &[]);
+                    let v = output::json(
+                        None,
+                        "fail",
+                        1,
+                        started.elapsed().as_secs_f64(),
+                        &[],
+                        &[],
+                        &gate,
+                    );
                     println!("{v}");
                 }
                 return Ok(ExitCode::from(1));
@@ -1384,6 +1465,36 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             }
         }
     }
+
+    // In an export the fingerprints are computed again from its files, as for
+    // a work tree: the checks run on that content, so it must be the content
+    // their passes are recorded for, and the same computation decides after a
+    // check ended.
+    let (mut fpr, local_shared, protected_shared) = match &export {
+        Some(e) if (0..items.len()).any(|i| sel.runs[i] && items[i].fp.is_ok()) => {
+            let mut xf = Fingerprinter::new(e.path(), Source::Worktree)?
+                .with_export(e.path())
+                .with_export_git_dir(e.orig_git_dir())
+                .with_versions_dir(&repo.root);
+            let xl = xf.shared(&local)?;
+            let xp = protected.as_ref().map(|c| xf.shared(c)).transpose()?;
+            for (i, item) in items.iter().enumerate() {
+                let (Some(fp), true) = (item.fp.as_ref().ok(), sel.runs[i]) else {
+                    continue;
+                };
+                let shared = match item.side {
+                    Side::Local => Some(&xl),
+                    Side::Protected => xp.as_ref(),
+                };
+                let Some(shared) = shared else { continue };
+                if xf.check(shared, &item.check).ok().as_ref() != Some(fp) {
+                    return Err(format!("export differs from the index in {}", item.key));
+                }
+            }
+            (xf, xl, xp)
+        }
+        _ => (fpr, local_shared, protected_shared),
+    };
 
     let mut lines: Vec<Line> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
@@ -1412,7 +1523,13 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
     emit(
         &record,
         &event_errors,
-        &Event::run_start(&wt, &run_id, &cmd_line, "worktree", &selected_names),
+        &Event::run_start(
+            &wt,
+            &run_id,
+            &cmd_line,
+            if args.staged { "index" } else { "worktree" },
+            &selected_names,
+        ),
     );
     let mut end_guard = RunEndGuard {
         record: &record,
@@ -1446,7 +1563,8 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             };
             // Under `--against` the shown names of protected entries carry
             // the commit, and a hint per commit would pile up.
-            let hinted = args.against.is_none() || item.side == Side::Local;
+            // Nor does a run on an export write hint files.
+            let hinted = !args.staged && (args.against.is_none() || item.side == Side::Local);
             if let (true, true, true, Some(shared)) =
                 (sel.selected[i], item.fp.is_ok(), hinted, shared)
             {
@@ -1519,7 +1637,8 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             .collect();
 
         let ctx = Ctx {
-            root: &repo.root,
+            root: &run_root,
+            in_export: export.is_some(),
             items: &items,
             cfgs: [Some(&local), protected.as_ref()],
             fp: Mutex::new(FpState {
@@ -1672,12 +1791,12 @@ pub fn run(repo: &Repo, args: &RunArgs, opts: &Options) -> Result<ExitCode, Stri
             return Err(e.clone());
         }
         let shown = lines.as_slice();
-        let fixed = output::json(shown_run.as_deref(), "fail", exit, total, shown, &[])
+        let fixed = output::json(shown_run.as_deref(), "fail", exit, total, shown, &[], &gate)
             .to_string()
             .len();
         let ex = output::excerpts(shown, &matchers, fixed);
         let word = if failed { "fail" } else { "pass" };
-        let v = output::json(shown_run.as_deref(), word, exit, total, shown, &ex);
+        let v = output::json(shown_run.as_deref(), word, exit, total, shown, &ex, &gate);
         println!("{v}");
         return Ok(ExitCode::from(exit));
     }

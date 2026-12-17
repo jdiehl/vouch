@@ -550,8 +550,8 @@ pub fn reference_transaction(state: &str) -> ExitCode {
     code
 }
 
-/// `pre-commit`: direct paths only, staged content equals the work tree and
-/// has every pass. Records nothing.
+/// `pre-commit`: direct paths only, and the index has every pass. The work
+/// tree plays no part. Records nothing.
 pub fn pre_commit() -> ExitCode {
     let ctx = match context(true) {
         Ok(c) => c,
@@ -619,17 +619,11 @@ fn pre_commit_decide(ctx: &Ctx, _old: &str) -> Result<(), String> {
         ));
     }
     let loaded = ctx.record.read()?;
-    let ij = status::judge_index(root, &ctx.branch, protected, &loaded)?;
-    if !ij.differing.is_empty() {
+    let judgement = status::judge_index(root, &ctx.branch, protected, &loaded)?;
+    if !judgement.passed() {
         return Err(format!(
-            "the work tree and the index differ in the inputs of {} (a changed, deleted or untracked input file): commit whole files only, then `vouch run` and commit again",
-            ij.differing.join(", ")
-        ));
-    }
-    if !ij.judgement.passed() {
-        return Err(format!(
-            "the staged content has no pass for {}: run `vouch run` outside the sandbox, then commit again",
-            named(&ij.judgement.missing)
+            "the staged content has no pass for {}: stage the files, run `vouch run --staged` outside the sandbox, then commit again",
+            named(&judgement.missing)
         ));
     }
     Ok(())

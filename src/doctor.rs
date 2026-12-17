@@ -51,7 +51,7 @@ pub fn doctor(repo: &Repo, json: bool) -> Result<ExitCode, String> {
 
     // vouch.branch against [gate] branch of the protected tip's config.
     match hooks::branch_state(root) {
-        Ok((_, p)) => problems.extend(p),
+        Ok(b) => problems.extend(b.problem),
         Err(e) => problems.push(e),
     }
 

@@ -118,11 +118,19 @@ pub struct RunArgs {
     /// protected branch.
     #[arg(long, value_name = "REF")]
     pub against: Option<String>,
+    /// Run on a snapshot of the index in an export and record the pass for
+    /// the index.
+    #[arg(long)]
+    pub staged: bool,
 }
 
 impl RunArgs {
     pub fn is_empty(&self) -> bool {
-        self.only.is_empty() && !self.all && self.files.is_empty() && self.against.is_none()
+        self.only.is_empty()
+            && !self.all
+            && self.files.is_empty()
+            && self.against.is_none()
+            && !self.staged
     }
 }
 
@@ -177,6 +185,11 @@ impl Command {
             Command::Status { against, .. } => against.as_deref(),
             _ => None,
         }
+    }
+
+    /// Whether this is `run --staged`.
+    pub fn staged(&self) -> bool {
+        matches!(self, Command::Run(a) if a.staged)
     }
 
     pub fn name(&self) -> &'static str {

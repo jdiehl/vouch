@@ -60,7 +60,9 @@ pub(super) fn json(
     secs: f64,
     lines: &[Line],
     excerpts: &[Vec<String>],
+    gate: &crate::hooks::GateState,
 ) -> Value {
+    let (gate_word, gate_reason) = gate.json();
     let checks: Vec<Value> = lines
         .iter()
         .enumerate()
@@ -85,6 +87,8 @@ pub(super) fn json(
         "verdict": verdict_word,
         "exit": exit,
         "secs": secs,
+        "gate": gate_word,
+        "gate_reason": gate_reason,
         "checks": checks,
     })
 }

@@ -31,8 +31,107 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The version of this vouch, written into the marker line of a hook.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The marker line of a hook file: the bare marker (written before the
+/// version existed) or the marker and a version. Anything after the marker
+/// and a space is the version text as written.
+fn marker_version(text: &str) -> Option<(&str, Option<&str>)> {
+    text.lines().find_map(|l| {
+        if l == MARKER {
+            Some((l, None))
+        } else {
+            l.strip_prefix(MARKER)
+                .and_then(|r| r.strip_prefix(' '))
+                .map(|v| (l, Some(v)))
+        }
+    })
+}
+
+/// One dot-separated part of a pre-release; numbers order before words.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Ident {
+    Num(u64),
+    Word(String),
+}
+
+/// `major.minor.patch` with an optional `-<pre-release>`, ordered as semver
+/// orders them (a pre-release is older than its release).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Version {
+    core: (u64, u64, u64),
+    pre: Option<Vec<Ident>>,
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        self.core
+            .cmp(&other.core)
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => Equal,
+                (None, Some(_)) => Greater,
+                (Some(_), None) => Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn plain_number(p: &str) -> Option<u64> {
+    if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    p.parse().ok()
+}
+
+/// A version of three plain numbers and an optional pre-release; anything
+/// else (build metadata included) is no version.
+fn parse_version(v: &str) -> Option<Version> {
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (v, None),
+    };
+    let mut parts = core.split('.');
+    let mut num = || plain_number(parts.next()?);
+    let core_nums = (num()?, num()?, num()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let pre = match pre {
+        None => None,
+        Some(p) => Some(
+            p.split('.')
+                .map(|i| {
+                    if i.is_empty() || !i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                        return None;
+                    }
+                    Some(plain_number(i).map_or_else(|| Ident::Word(i.to_string()), Ident::Num))
+                })
+                .collect::<Option<Vec<_>>>()?,
+        ),
+    };
+    Some(Version {
+        core: core_nums,
+        pre,
+    })
+}
+
 /// The text of the hook `name`, pinned to `exe`.
 pub fn hook_text(exe: &Path, name: &str) -> String {
+    template(exe, name, &format!("{MARKER} {VERSION}"))
+}
+
+/// The hook text of this vouch with `marker` as its marker line. The
+/// template has not changed since the first version, so every older hook is
+/// compared with it.
+fn template(exe: &Path, name: &str, marker: &str) -> String {
     // git runs reference-transaction in three states and only `prepared`
     // decides: the other two skip the second process.
     let skip = if name == "reference-transaction" {
@@ -41,7 +140,7 @@ pub fn hook_text(exe: &Path, name: &str) -> String {
         ""
     };
     format!(
-        "#!/bin/sh\n{MARKER}\n{skip}exec {} hook {name} \"$@\"\n",
+        "#!/bin/sh\n{marker}\n{skip}exec {} hook {name} \"$@\"\n",
         shell_quote(&exe.to_string_lossy())
     )
 }
@@ -147,7 +246,7 @@ pub fn install(repo: &Repo, json: bool) -> Result<ExitCode, String> {
         match std::fs::read(&f) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
-                if !text.lines().any(|l| l == MARKER) {
+                if marker_version(&text).is_none() {
                     return Err(format!(
                         "{} exists and is not managed by vouch; not overwritten",
                         f.display()
@@ -238,6 +337,11 @@ pub struct HookInfo {
     /// The hook file carries the marker and may be removed.
     pub ours: bool,
     pub missing: bool,
+    /// The gate-off reason of the problem (section "closed set"); `None`
+    /// for no problem and for a problem that only concerns the version.
+    pub reason: Option<String>,
+    /// A line for stderr: the hook is from an older vouch.
+    pub note: Option<String>,
 }
 
 fn inspect(dir: &Path, name: &'static str, exe: &Path) -> HookInfo {
@@ -245,18 +349,32 @@ fn inspect(dir: &Path, name: &'static str, exe: &Path) -> HookInfo {
     let info = |desc: &str, problem: Option<String>, ours: bool| HookInfo {
         name,
         desc: desc.to_string(),
+        reason: None,
         problem,
         ours,
         missing: false,
+        note: None,
+    };
+    // The same with the reason of the gate.
+    let off = |reason: &str, h: HookInfo| HookInfo {
+        reason: Some(if reason.starts_with("pinned") {
+            reason.to_string()
+        } else {
+            format!("{name} hook {reason}")
+        }),
+        ..h
     };
     let foreign = || {
-        info(
-            "foreign (not managed by vouch)",
-            Some(format!(
-                "the {name} hook {} is not managed by vouch, so the gate does not run through it; move it away and run `vouch hooks install`, or call `vouch hook {name}` from it",
-                f.display()
-            )),
-            false,
+        off(
+            "foreign",
+            info(
+                "foreign (not managed by vouch)",
+                Some(format!(
+                    "the {name} hook {} is not managed by vouch, so the gate does not run through it; move it away and run `vouch hooks install`, or call `vouch hook {name}` from it",
+                    f.display()
+                )),
+                false,
+            ),
         )
     };
     let executable;
@@ -264,21 +382,27 @@ fn inspect(dir: &Path, name: &'static str, exe: &Path) -> HookInfo {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return HookInfo {
                 missing: true,
-                ..info(
+                ..off(
                     "missing",
-                    Some(format!(
-                        "the {name} hook is missing in {}; run `vouch hooks install`",
-                        dir.display()
-                    )),
-                    false,
+                    info(
+                        "missing",
+                        Some(format!(
+                            "the {name} hook is missing in {}; run `vouch hooks install`",
+                            dir.display()
+                        )),
+                        false,
+                    ),
                 )
             }
         }
         Err(e) => {
-            return info(
-                &format!("unreadable ({e})"),
-                Some(format!("cannot inspect {}: {e}", f.display())),
-                false,
+            return off(
+                "unreadable",
+                info(
+                    &format!("unreadable ({e})"),
+                    Some(format!("cannot inspect {}: {e}", f.display())),
+                    false,
+                ),
             )
         }
         Ok(m) if m.file_type().is_symlink() => return foreign(),
@@ -287,33 +411,43 @@ fn inspect(dir: &Path, name: &'static str, exe: &Path) -> HookInfo {
     let text = match std::fs::read(&f) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) => {
-            return info(
-                &format!("unreadable ({e})"),
-                Some(format!("cannot read {}: {e}", f.display())),
-                false,
+            return off(
+                "unreadable",
+                info(
+                    &format!("unreadable ({e})"),
+                    Some(format!("cannot read {}: {e}", f.display())),
+                    false,
+                ),
             )
         }
     };
-    if !text.lines().any(|l| l == MARKER) {
+    let Some((marker, written)) = marker_version(&text) else {
         return foreign();
-    }
+    };
+    let shown = written.unwrap_or("(unversioned)");
     let Some(pin) = text.lines().find_map(unquote_pin) else {
-        return info(
-            "installed by vouch, pinned binary unreadable",
-            Some(format!(
-                "the {name} hook does not name its binary; run `vouch hooks install`"
-            )),
-            true,
+        return off(
+            "names no binary",
+            info(
+                &format!("installed by vouch {shown}, pinned binary unreadable"),
+                Some(format!(
+                    "the {name} hook does not name its binary; run `vouch hooks install`"
+                )),
+                true,
+            ),
         );
     };
     let pinned = Path::new(&pin);
     if !pinned.is_file() {
-        return info(
-            &format!("installed by vouch, pinned to {pin} (missing)"),
-            Some(format!(
-                "the binary {pin} pinned in the {name} hook does not exist, so the hook refuses every update; run `vouch hooks install` with the current binary"
-            )),
-            true,
+        return off(
+            "pinned vouch missing",
+            info(
+                &format!("installed by vouch {shown}, pinned to {pin} (missing)"),
+                Some(format!(
+                    "the binary {pin} pinned in the {name} hook does not exist, so the hook refuses every update; run `vouch hooks install` with the current binary"
+                )),
+                true,
+            ),
         );
     }
     let same = pinned.canonicalize().ok().as_deref() == Some(exe);
@@ -322,22 +456,71 @@ fn inspect(dir: &Path, name: &'static str, exe: &Path) -> HookInfo {
     } else {
         "another binary"
     };
-    let problem = if !executable {
-        Some(format!(
-            "the {name} hook is not executable, so git ignores it and the gate does not run; run `vouch hooks install`"
-        ))
-    } else {
-        (text != hook_text(pinned, name)).then(|| {
-            format!(
-                "the {name} hook was edited after install; run `vouch hooks install` to restore it"
-            )
-        })
+    let desc = format!("installed by vouch {shown}, pinned to {pin} ({which})");
+    // The version of the marker against this vouch's; a text that does not
+    // parse is an edit.
+    let mine = parse_version(VERSION);
+    let theirs = match written {
+        None => Some(None),
+        Some(v) => parse_version(v).map(Some),
     };
-    info(
-        &format!("installed by vouch, pinned to {pin} ({which})"),
-        problem,
-        true,
-    )
+    let newer = matches!(&theirs, Some(Some(t)) if Some(t) > mine.as_ref());
+    if !executable {
+        return off(
+            "not executable",
+            info(
+                &desc,
+                Some(format!(
+                    "the {name} hook is not executable, so git ignores it and the gate does not run; run `vouch hooks install`"
+                )),
+                true,
+            ),
+        );
+    }
+    if theirs.is_none() || text != template(pinned, name, marker) {
+        let hint = if newer {
+            " (if a newer vouch wrote it, upgrade vouch)"
+        } else {
+            ""
+        };
+        return off(
+            "edited",
+            info(
+                &desc,
+                Some(format!(
+                    "the {name} hook was edited after install; run `vouch hooks install` to restore it{hint}"
+                )),
+                true,
+            ),
+        );
+    }
+    // Unedited. Another version is a problem for `hooks status` and
+    // `doctor`, not for the gate.
+    if theirs == Some(mine.clone()) {
+        return info(&desc, None, true);
+    }
+    if newer {
+        return info(
+            &desc,
+            Some(format!(
+                "the {name} hook is from vouch {shown}, newer than this vouch {VERSION}; upgrade vouch"
+            )),
+            true,
+        );
+    }
+    let from = written.unwrap_or("(unversioned)");
+    HookInfo {
+        note: Some(format!(
+            "vouch: note: {name} hook is from vouch {from}; run vouch hooks install"
+        )),
+        ..info(
+            &desc,
+            Some(format!(
+                "the {name} hook is from vouch {from}, older than this vouch {VERSION}; run `vouch hooks install`"
+            )),
+            true,
+        )
+    }
 }
 
 pub fn inspect_all(dir: &Path) -> Vec<HookInfo> {
@@ -347,10 +530,18 @@ pub fn inspect_all(dir: &Path) -> Vec<HookInfo> {
     HOOKS.iter().map(|n| inspect(dir, n, &exe)).collect()
 }
 
-/// `(description, problem)` of `vouch.branch` against the `[gate] branch` of
+/// What `branch_state` found: how to show it, the problem with its remedy
+/// and the reason the gate is off because of it.
+pub struct BranchState {
+    pub desc: String,
+    pub problem: Option<String>,
+    pub reason: Option<&'static str>,
+}
+
+/// The state of `vouch.branch` against the `[gate] branch` of
 /// the config at the tip of `vouch.branch` (the config the gate itself uses);
 /// `hooks status` and `doctor` both call this.
-pub fn branch_state(root: &Path) -> Result<(String, Option<String>), String> {
+pub fn branch_state(root: &Path) -> Result<BranchState, String> {
     let configured = crate::record::protected_branch(root)?;
     let cfg = match run::load_protected(root, &configured) {
         Ok(Some(c)) => c,
@@ -365,26 +556,28 @@ pub fn branch_state(root: &Path) -> Result<(String, Option<String>), String> {
                 .status()
                 .is_ok_and(|s| s.success());
             return Ok(if exists {
-                (
-                    format!("vouch.branch {configured} (no vouch.toml at its tip)"),
-                    Some(format!(
+                BranchState {
+                    desc: format!("vouch.branch {configured} (no vouch.toml at its tip)"),
+                    problem: Some(format!(
                         "branch {configured} has no vouch.toml, so the gate has no checks to hold; commit one to {configured}"
                     )),
-                )
+                    reason: Some("no vouch.toml at the protected tip"),
+                }
             } else {
-                (
-                    format!("vouch.branch {configured} does not exist"),
-                    Some(format!(
+                BranchState {
+                    desc: format!("vouch.branch {configured} does not exist"),
+                    problem: Some(format!(
                         "vouch.branch {configured} does not exist; create the branch, or run `vouch hooks install` after setting [gate] branch to an existing one"
                     )),
-                )
+                    reason: Some("vouch.branch does not exist"),
+                }
             });
         }
         Err(e) => {
             let msg = format!(
                 "cannot read the protected config of {configured}: {e}; check `git rev-parse {configured}` and its vouch.toml"
             );
-            return Ok((msg.clone(), Some(msg)));
+            return Ok(unreadable(msg));
         }
     };
     let gate = match run::normalize_branch(root, &cfg.gate.branch, "[gate] branch") {
@@ -393,22 +586,114 @@ pub fn branch_state(root: &Path) -> Result<(String, Option<String>), String> {
             let msg = format!(
                 "[gate] branch in vouch.toml of {configured} is invalid: {e}; fix it and commit it to {configured}, then run `vouch hooks install`"
             );
-            return Ok((msg.clone(), Some(msg)));
+            return Ok(unreadable(msg));
         }
     };
     if configured == gate {
-        Ok((
-            format!("vouch.branch {configured} (matches [gate] branch)"),
-            None,
-        ))
+        Ok(BranchState {
+            desc: format!("vouch.branch {configured} (matches [gate] branch)"),
+            problem: None,
+            reason: None,
+        })
     } else {
-        Ok((
-            format!("vouch.branch {configured} differs from [gate] branch {gate}"),
-            Some(format!(
+        Ok(BranchState {
+            desc: format!("vouch.branch {configured} differs from [gate] branch {gate}"),
+            problem: Some(format!(
                 "vouch.branch is {configured} but [gate] branch is {gate}; run `vouch hooks install` to update it (the first merge then needs one full `vouch run`)"
             )),
-        ))
+            reason: Some("vouch.branch differs from [gate] branch"),
+        })
     }
+}
+
+fn unreadable(msg: String) -> BranchState {
+    BranchState {
+        desc: msg.clone(),
+        problem: Some(msg),
+        reason: Some("vouch config unreadable"),
+    }
+}
+
+/// Whether the gate holds, and why not. `reason` is one of the closed set of
+/// strings; `notes` are the lines for stderr about hooks of an older vouch,
+/// which do not turn the gate off.
+pub struct GateState {
+    pub reason: Option<String>,
+    pub notes: Vec<String>,
+}
+
+impl GateState {
+    /// The values of the `gate` and `gate_reason` fields.
+    pub fn json(&self) -> (&'static str, Option<&str>) {
+        (
+            if self.reason.is_none() { "on" } else { "off" },
+            self.reason.as_deref(),
+        )
+    }
+
+    /// The warning and the notes, on stderr.
+    pub fn warn(&self) {
+        if let Some(r) = &self.reason {
+            eprintln!("vouch: warning: gate off: {r}");
+        }
+        for n in &self.notes {
+            eprintln!("{n}");
+        }
+    }
+}
+
+/// The gate as `hooks status` sees it: the first problem in its order, other
+/// than the version of a hook.
+pub fn gate_state(root: &Path) -> GateState {
+    let mut reason = None;
+    let mut notes = Vec::new();
+    match hooks_dir(root) {
+        Ok(dir) => {
+            for h in inspect_all(&dir) {
+                if reason.is_none() {
+                    reason = h.reason;
+                }
+                notes.extend(h.note);
+            }
+        }
+        Err(_) => reason = Some("hooks directory invalid".to_string()),
+    }
+    if reason.is_none() {
+        reason = Some(match branch_state(root) {
+            Ok(b) => match b.reason {
+                Some(r) => r.to_string(),
+                None => {
+                    return GateState {
+                        reason: None,
+                        notes,
+                    }
+                }
+            },
+            Err(_) => "vouch config unreadable".to_string(),
+        });
+    }
+    GateState { reason, notes }
+}
+
+/// Whether `vouch.branch` is set in the common git config: hooks were
+/// installed once.
+pub fn vouch_branch_set(root: &Path) -> bool {
+    let Ok(common) = git_text(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) else {
+        return false;
+    };
+    git(root)
+        .args([
+            "config",
+            "--file",
+            &format!("{common}/config"),
+            "--get",
+            "vouch.branch",
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.trim_ascii().is_empty())
 }
 
 pub fn status(repo: &Repo, json: bool) -> Result<ExitCode, String> {
@@ -430,9 +715,9 @@ pub fn status(repo: &Repo, json: bool) -> Result<ExitCode, String> {
             None
         }
     };
-    let (desc, problem) = branch_state(root)?;
-    lines.push(desc);
-    problems.extend(problem);
+    let b = branch_state(root)?;
+    lines.push(b.desc);
+    problems.extend(b.problem);
     let ok = problems.is_empty();
     let message = if ok {
         "hooks ok".to_string()
@@ -488,4 +773,42 @@ pub fn uninstall(repo: &Repo, json: bool) -> Result<ExitCode, String> {
         println!("vouch: {message}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_crate_version_parses() {
+        assert!(parse_version(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    #[test]
+    fn a_pre_release_parses_and_orders_as_semver_does() {
+        let rc1 = parse_version("0.3.0-rc.1").unwrap();
+        let rc2 = parse_version("0.3.0-rc.2").unwrap();
+        let rc10 = parse_version("0.3.0-rc.10").unwrap();
+        let release = parse_version("0.3.0").unwrap();
+        let before = parse_version("0.2.9").unwrap();
+        assert!(before < rc1 && rc1 < rc2 && rc2 < rc10 && rc10 < release);
+        assert_eq!(rc1, parse_version("0.3.0-rc.1").unwrap());
+    }
+
+    #[test]
+    fn text_that_is_no_version_does_not_parse() {
+        for v in [
+            "",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "1.2.x",
+            "1.2.3-",
+            "1.2.3-a..b",
+            "1.2.3+b",
+            "v1.2.3",
+        ] {
+            assert!(parse_version(v).is_none(), "{v}");
+        }
+    }
 }

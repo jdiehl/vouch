@@ -128,9 +128,15 @@ fn main() -> ExitCode {
     if cli.config.is_some() && matches!(command, Command::Status { since: Some(_), .. }) {
         return fail("--config cannot be combined with --since: the audit reads the vouch.toml of each commit");
     }
+    if cli.config.is_some() && command.staged() {
+        return fail(
+            "--config cannot be combined with --staged: the staged vouch.toml is the local config",
+        );
+    }
     // With `--against` the work tree needs no vouch.toml of its own: the
-    // commit that is judged may be the one that removed it.
-    let optional_config = command.against().is_some() && cli.config.is_none();
+    // commit that is judged may be the one that removed it. With `--staged`
+    // the local config is the staged one.
+    let optional_config = (command.against().is_some() || command.staged()) && cli.config.is_none();
     let mut repo = match repo::resolve(
         cli.dir.as_deref(),
         cli.config.as_deref(),

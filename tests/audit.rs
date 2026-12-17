@@ -134,7 +134,9 @@ fn a_passed_range_exits_0_and_prints_the_base() {
     assert_eq!(v["verdict"], "pass");
     assert_eq!(result_of(&v, &one), "audited");
     assert_eq!(result_of(&v, &two), "audited");
-    assert!(v["gate"].is_null() && v["gate_reason"].is_null());
+    // No hooks in this repository: the gate is off, and the fields say so.
+    assert_eq!(v["gate"], "off");
+    assert_eq!(v["gate_reason"], "reference-transaction hook missing");
     assert_eq!(v["audited_written"], 0);
     assert!(v["audit_note"].is_null());
     assert_eq!(v["commits"][0]["pass_may_be_pruned"], false);

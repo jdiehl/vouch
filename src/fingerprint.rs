@@ -223,6 +223,11 @@ pub struct Fingerprinter {
     computed_cache: HashMap<String, Result<Vec<String>, String>>,
     env: HashMap<OsString, OsString>,
     command_timeout: Duration,
+    /// Where `[versions]` commands run, when not in `root`.
+    versions_dir: Option<PathBuf>,
+    /// The root is an export: files are hashed with the original's git dir
+    /// (filters, attributes) and the export as work tree.
+    export_git_dir: Option<PathBuf>,
 }
 
 fn git_for(root: &Path, source: &Source) -> Command {
@@ -430,6 +435,8 @@ impl Fingerprinter {
             env: std::env::vars_os().collect(),
             command_timeout: COMMAND_TIMEOUT,
             memo: memo.cloned(),
+            versions_dir: None,
+            export_git_dir: None,
         })
     }
 
@@ -596,6 +603,35 @@ impl Fingerprinter {
         self
     }
 
+    /// The root is an export (a repository of its own) of `git_dir`'s
+    /// repository: hash its files with `GIT_DIR` that and the export as
+    /// `GIT_WORK_TREE`, so a clean filter finds what it reads there.
+    pub fn with_export_git_dir(mut self, git_dir: &Path) -> Fingerprinter {
+        self.export_git_dir = Some(git_dir.to_path_buf());
+        self
+    }
+
+    /// A git call that reads the files of the root.
+    fn git_files(&self) -> Command {
+        let mut c = git(&self.root);
+        if let Some(g) = &self.export_git_dir {
+            // The export's own index, so the original's live index is neither
+            // read nor refreshed.
+            c.env("GIT_DIR", g)
+                .env("GIT_WORK_TREE", &self.root)
+                .env("GIT_INDEX_FILE", self.root.join(".git/index"))
+                .args(["-c", "core.splitIndex=false", "-c", "core.fsmonitor=false"]);
+        }
+        c
+    }
+
+    /// Run the `[versions]` commands in `dir` (the top directory of the
+    /// original work tree) and not in the root of this source.
+    pub fn with_versions_dir(mut self, dir: &Path) -> Fingerprinter {
+        self.versions_dir = Some(dir.to_path_buf());
+        self
+    }
+
     /// Replace the timeout of `computed` and `[versions]` commands.
     pub fn with_command_timeout(mut self, t: Duration) -> Fingerprinter {
         self.command_timeout = t;
@@ -756,7 +792,8 @@ impl Fingerprinter {
             "working-tree-encoding",
             "crlf",
         ];
-        let mut child = git(&self.root)
+        let mut child = self
+            .git_files()
             .args(["check-attr", "-z", "--stdin"])
             .args(ATTRS)
             .stdin(Stdio::piped())
@@ -832,7 +869,8 @@ impl Fingerprinter {
     }
 
     fn hash_chunk(&self, paths: &[&str]) -> Result<Vec<String>, String> {
-        let mut child = git(&self.root)
+        let mut child = self
+            .git_files()
             .args(["hash-object", "--stdin-paths"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -992,7 +1030,8 @@ impl Fingerprinter {
         for (name, cmd) in &cfg.versions {
             // Output and failure have different framing tags, so no output
             // can produce the bytes of a failure.
-            let key = (self.root.clone(), cmd.clone(), self.command_timeout);
+            let vdir = self.versions_dir.as_ref().unwrap_or(&self.root);
+            let key = (vdir.clone(), cmd.clone(), self.command_timeout);
             let cached = self
                 .memo
                 .as_ref()
@@ -1000,8 +1039,8 @@ impl Fingerprinter {
             let result = match cached {
                 Some(r) => r,
                 None => {
-                    let r = run_sh(cmd, &self.root, self.command_timeout, true)
-                        .map(|o| (o.status, o.stdout));
+                    let r =
+                        run_sh(cmd, vdir, self.command_timeout, true).map(|o| (o.status, o.stdout));
                     if let Some(m) = &self.memo {
                         lock_memo(&m.versions).insert(key, r.clone());
                     }

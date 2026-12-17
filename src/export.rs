@@ -22,9 +22,22 @@ const INDEX_COPY: &str = "vouch-index-source";
 pub struct Export {
     dir: tempfile::TempDir,
     _lock: File,
+    tree_id: String,
+    orig_git_dir: PathBuf,
 }
 
 impl Export {
+    /// The tree the export was built from; its objects are readable in the
+    /// export's own repository.
+    pub fn tree_id(&self) -> &str {
+        &self.tree_id
+    }
+
+    /// The git dir of the repository the export was made from.
+    pub fn orig_git_dir(&self) -> &Path {
+        &self.orig_git_dir
+    }
+
     /// The top directory of the export's work tree.
     pub fn path(&self) -> &Path {
         self.dir.path()
@@ -471,7 +484,12 @@ fn build(root: &Path, tree: Tree) -> Result<Export, String> {
     };
     io("HEAD", fs::write(gd.join("HEAD"), head))?;
 
-    Ok(Export { dir, _lock: lock })
+    Ok(Export {
+        dir,
+        _lock: lock,
+        tree_id,
+        orig_git_dir: orig.git_dir.clone(),
+    })
 }
 
 /// Append the copied entries and the settings of every export to the config

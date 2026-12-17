@@ -420,6 +420,7 @@ struct Report {
     audited_written: usize,
     /// Why they were not all written.
     audit_note: Option<String>,
+    gate: crate::hooks::GateState,
 }
 
 /// The causes of a missing pass and how to run the commit again; printed once,
@@ -585,6 +586,7 @@ impl Report {
 
     fn print_json(&self) {
         let code = u8::from(!self.passed());
+        let (gate_word, gate_reason) = self.gate.json();
         let mut obj = json!({
             "version": 1,
             "command": "status",
@@ -592,8 +594,8 @@ impl Report {
             "commit": self.tip,
             "verdict": if self.passed() { "pass" } else { "fail" },
             "exit": code,
-            "gate": null,
-            "gate_reason": null,
+            "gate": gate_word,
+            "gate_reason": gate_reason,
             "since": self.base,
             "ancestor": self.ancestor,
             "checks": null,
@@ -680,7 +682,13 @@ impl Report {
 }
 
 /// `vouch status <rev> --since <base_name>`.
-pub fn audit(repo: &Repo, rev: &str, base_name: &str, json_out: bool) -> Result<ExitCode, String> {
+pub fn audit(
+    repo: &Repo,
+    rev: &str,
+    base_name: &str,
+    json_out: bool,
+    gate: crate::hooks::GateState,
+) -> Result<ExitCode, String> {
     let root = &repo.root;
     let tip = resolve_commit(root, rev)?;
     let base = resolve_commit(root, base_name)?;
@@ -752,6 +760,7 @@ pub fn audit(repo: &Repo, rev: &str, base_name: &str, json_out: bool) -> Result<
         prune,
         audited_written,
         audit_note,
+        gate,
     };
     if json_out {
         report.print_json();

@@ -66,6 +66,17 @@ Nothing here is scheduled and none has an increment ID. These items came out of 
 - Largest item, last.
 - Done when: a commit that adds a failing `scripts/test-new` is refused without a change of `vouch.toml`.
 
+## 8. Faster test suite
+
+- Why: the `test` check takes about 105–155s, and every change pays for it. About 570 tests in 23 test binaries plus unit tests (0.2.0).
+- Target: speed, not the number of tests. About 10x faster (around 15s for the `test` check after a change to `src/`).
+- Order: measure the time per binary and find the slow tests first; then for each slow test make it faster, combine it with tests that build the same setup, or replace its coverage more cheaply (a unit test of the function, the decision logic without git or processes, a smaller setup, a check folded into a fast test); remove a test only last. Merge the integration test files into one test binary (saves linking 23 times) as the last, separate commit.
+- Rules: production code is not weakened for speed; test-only switches are off by default and cannot be set from `vouch.toml`; tests stay deterministic; every acceptance criterion keeps a test.
+- Not wanted: a full mutation baseline (too slow for what it shows) or a target count of tests.
+- The review checks each removed test that guarded a wrong pass or a gate bypass by breaking the code it covered and running the remaining suite; if nothing fails, the test comes back.
+- Started once in December 2026 and stopped by the user before any change; to be run after M2, with no other branch changing tests at the same time.
+- Done when: the `test` check is about 10x faster, and the report lists per slow test what was done and why.
+
 ## Small known points
 
 Not blocking.
