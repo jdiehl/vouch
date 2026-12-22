@@ -154,15 +154,22 @@ jobs:
               | jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | "\(.id) \(.draft)"'
           }
 
-          # The tag must still point at the commit that was built. The commits
-          # endpoint resolves a tag to its commit, annotated or not. An API
-          # error or an empty answer fails too.
+          # The tag must still point at the commit that was built. git ls-remote
+          # lists an annotated tag as the tag object plus a "^{}" line with its
+          # commit, a lightweight tag as one line with the commit. A git error
+          # or an empty answer fails too.
           check_tag() {
-            local now
-            now="$(gh api "repos/${GH_REPO}/commits/tags/${TAG}" --jq .sha)" || {
+            local refs now
+            refs="$(GIT_TERMINAL_PROMPT=0 git ls-remote "https://github.com/${GH_REPO}" \
+              "refs/tags/${TAG}" "refs/tags/${TAG}^{}")" || {
               echo "error: cannot resolve ${TAG}" >&2
               return 1
             }
+            now="$(awk -v ref="refs/tags/${TAG}" '
+              $2 == ref { plain = $1 }
+              $2 == ref "^{}" { peeled = $1 }
+              END { print (peeled != "" ? peeled : plain) }
+            ' <<< "$refs")"
             if [ -z "$now" ]; then
               echo "error: cannot resolve ${TAG}: empty answer" >&2
               return 1
